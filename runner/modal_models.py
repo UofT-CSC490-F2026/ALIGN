@@ -7,9 +7,12 @@ import modal
 
 from arbiter_training.modal_app import app, cache_volume, inference_image
 
+# This module imports arbiter_training, so the container needs that package too.
+coding_image = inference_image.add_local_python_source("arbiter_training")
+
 
 @app.cls(
-    image=inference_image,
+    image=coding_image,
     gpu="H100",
     max_containers=1,
     startup_timeout=3600,
