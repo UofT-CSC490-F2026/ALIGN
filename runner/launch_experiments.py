@@ -236,9 +236,11 @@ def main(argv=None):
     parser.add_argument("--agent-context", type=int, default=32768)
     parser.add_argument("--checkpoint", default=DEFAULT_ADAPTER)
     parser.add_argument("--max-steps", type=int, default=20)
-    parser.add_argument("--model-timeout", type=int, default=180)
+    parser.add_argument("--model-timeout", type=int, default=10800,
+                        help="Remote call wait including cold start (default: 3 hours; bounded by trial deadline)")
     parser.add_argument("--tool-timeout", type=int, default=30)
-    parser.add_argument("--trial-timeout", type=int, default=600)
+    parser.add_argument("--trial-timeout", type=int, default=10800,
+                        help="Total deadline per trial, including cold starts (default: 3 hours)")
     args = parser.parse_args(argv)
     try:
         seeds = unique_csv(args.seeds, int)

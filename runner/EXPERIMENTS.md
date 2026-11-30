@@ -47,7 +47,12 @@ with 5 selected tasks, 2 seed identifiers and 3 ablations:
 Omit --limit to select every task in the file. Repeat --task-key to explicitly
 select individual tasks. The default maximum is three trials; raise it
 explicitly before scaling. This is a trial count cap, not a dollar cap.
-Model calls have token/context limits, and the runner enforces trial deadlines.
+Model calls have token/context limits. Each Modal coding or arbiter container has a
+one-hour startup timeout and a three-hour input execution timeout. The launcher
+also defaults to a three-hour remote-call wait and three-hour total deadline per
+trial (including cold starts), whichever expires first. Docker tool timeout
+remains 30 seconds. The three-hour trial deadline is not a matrix-wide or dollar cap.
+Use Modal SDK 1.1.4 or newer for explicit startup_timeout support.
 The seed is a trial identifier, not a guarantee of deterministic GPU inference.
 
 The launcher runs trials serially to bound local Docker and GPU load. Agents

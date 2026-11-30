@@ -98,7 +98,8 @@ def infer_batch(model_name: str, batch: list[list[dict]], adapter_path: str = ""
 @app.cls(
     image=inference_image,
     gpu="H100",
-    timeout=3600,
+    startup_timeout=3600,
+    timeout=10800,
     volumes={"/root/.cache/huggingface": cache_volume,
              "/checkpoints": checkpoint_volume},
 )

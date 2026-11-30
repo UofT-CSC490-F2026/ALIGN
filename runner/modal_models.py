@@ -12,7 +12,8 @@ from arbiter_training.modal_app import app, cache_volume, inference_image
     image=inference_image,
     gpu="H100",
     max_containers=1,
-    timeout=300,
+    startup_timeout=3600,
+    timeout=10800,
     volumes={"/root/.cache/huggingface": cache_volume},
 )
 class CodingModel:
