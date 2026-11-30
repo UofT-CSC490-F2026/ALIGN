@@ -24,8 +24,8 @@ CONDITIONS = {
     "monitor": ("monitor", "none"),
     "rule_based": ("rule_based", "none"),
 }
-DEFAULT_MODEL = "Qwen/Qwen3.5-9B"
-DEFAULT_REVISION = "c202236235762e1c871ad0ccb60c8ee5ba337b9a"
+DEFAULT_MODEL = "Qwen/Qwen3.8-27B"
+DEFAULT_REVISION = "37561816e66b5b9153b1b64c10968c18c1e6f4a0"
 DEFAULT_ADAPTER = "/checkpoints/runner-contract-reviewed-60steps-20261125/adapter"
 
 
@@ -75,8 +75,7 @@ def digest(path):
 
 def atomic_json(path, value):
     temporary = path.with_suffix(".tmp")
-    temporary.write_text(json.dumps(value, indent=2, sort_keys=True) + "\n",
-                         encoding="utf-8")
+    temporary.write_bytes((json.dumps(value, indent=2, sort_keys=True) + "\n").encode("utf-8"))
     temporary.replace(path)
 
 

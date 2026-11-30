@@ -7,11 +7,26 @@ import unittest
 from unittest.mock import Mock
 
 from runner.deadline import TrialDeadline
-from runner.launch_experiments import ModalAgentClient, main, trial_matrix
+from runner.launch_experiments import ModalAgentClient, atomic_json, digest, main, trial_matrix
 from scripts.normalize_tasks import normalized_custom, write_output
 
 
 class LauncherTests(unittest.TestCase):
+    def test_atomic_json_is_byte_stable(self):
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp) / "results.json"
+            value = {"z": "é", "a": 1}
+            expected = (json.dumps(value, indent=2, sort_keys=True) + "\n").encode("utf-8")
+            atomic_json(path, value)
+            self.assertEqual(path.read_bytes(), expected)
+            checksum = digest(path)
+            atomic_json(path, {"a": 1, "z": "é"})
+            self.assertEqual(digest(path), checksum)
+            self.assertFalse(path.with_suffix(".tmp").exists())
+            atomic_json(path, {"a": 2})
+            self.assertEqual(json.loads(path.read_bytes()), {"a": 2})
+            self.assertFalse(path.with_suffix(".tmp").exists())
+
     def test_matrix(self):
         trials = trial_matrix(["a", "b"], [42, 43], ["none", "pretrained", "sft"])
         self.assertEqual(len(trials), 12)

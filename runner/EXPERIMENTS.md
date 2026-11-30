@@ -6,9 +6,9 @@ GPU on your laptop, or model training is required.
 
 The three model roles are a shared coding agent model (both coding agents
 have independent histories), pretrained Qwen arbiter, and Qwen + the existing
-LoRA adapter. The default coding model is the pinned Qwen3.5-9B base; choose
+LoRA adapter. The default coding model is the pinned Qwen3.8-27B model; choose
 another compatible chat model with --agent-model and its own --agent-revision
-before freezing the experiment. Both arbiter variants reuse Person 2's code.
+before freezing the experiment. Both arbiter variants reuse Person 2's Qwen3.5-9B base and code to preserve compatibility with the existing LoRA adapter. The larger coding model requires a live GPU memory smoke test.
 Only selected models are invoked, with at most one H100 container per variant.
 The existing adapter must be accessible in the active Modal workspace's
 align-arbiter-checkpoints volume. Changing a checkpoint label does not train it.
@@ -64,6 +64,7 @@ Each output directory has plan.json, pinned-images.json for live runs, and
 results.json with trial IDs, condition, seed, status, run UUID and bundle path.
 Each trial/attempt retains the runner's raw and staged bundles. The launcher
 checks bundle integrity and the trial identity before accepting an outcome.
+Launcher JSON artifacts use UTF-8 bytes with LF newlines on every platform.
 Completed means execution completed, not that both benchmark goals passed.
 Use the existing A2 import/evaluation pipeline for benchmark metrics.
 
