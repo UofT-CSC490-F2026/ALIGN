@@ -11,8 +11,8 @@ Git broker and pre-execution arbitration. See the [runner quickstart](runner/QUI
 
 | Scope | Covered | Total | Coverage |
 | --- | ---: | ---: | ---: |
-| Executable lines | 3772 | 3785 | 99.66% |
-| Branches | 1297 | 1310 | 99.01% |
+| Executable lines | 3932 | 4041 | 97.30% |
+| Branches | 1330 | 1392 | 95.55% |
 
 <!-- project-coverage:end -->
 
