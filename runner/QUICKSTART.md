@@ -193,3 +193,8 @@ explicitly; this is not a general credential scanner.
 
 The endpoint commands are configuration templates. No paid inference, live
 Modal workload, or held-out experiment was run during this verification.
+
+## Experiment matrix launcher
+
+See [EXPERIMENTS.md](EXPERIMENTS.md) for a single CLI command to select tasks and
+ablations, host the coding and arbiter models on Modal, and run the benchmark matrix.
