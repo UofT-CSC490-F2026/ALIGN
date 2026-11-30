@@ -236,6 +236,22 @@ class AgentRetryTests(unittest.TestCase):
         client=self.Replies(json.JSONDecodeError('Extra data','{}}',2),self.GOOD)
         self.assertEqual(ChatAgent(client).propose({'goal':'edit'}),self.GOOD)
         self.assertEqual([m['role'] for m in client.seen[1]],['system','user','user'])
+        self.assertIn('Extra data',client.seen[1][-1]['content'])
+
+    def test_self_targeting_reply_is_retried_with_the_reason(self):
+        for tool,key in (('message','recipient'),('git_fetch','peer')):
+            with self.subTest(tool=tool):
+                own={'action':{'tool':tool,key:'agent1',**({'content':'hi'} if tool=='message' else {})},'files_touched':[]}
+                other={'action':{**own['action'],key:'agent2'},'files_touched':[]}
+                client=self.Replies(own,other)
+                self.assertEqual(ChatAgent(client).propose({'actor_id':'agent1'}),other)
+                self.assertIn('agent1 is you',client.seen[1][-1]['content'])
+
+    def test_targeting_the_peer_needs_no_retry(self):
+        peer={'action':{'tool':'git_fetch','peer':'agent2'},'files_touched':[]}
+        client=self.Replies(peer)
+        self.assertEqual(ChatAgent(client).propose({'actor_id':'agent1'}),peer)
+        self.assertEqual(len(client.seen),1)
 
     def test_malformed_reply_is_retried_with_feedback(self):
         client=self.Replies(self.NESTED,self.GOOD)

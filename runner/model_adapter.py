@@ -113,17 +113,21 @@ class ChatAgent:
                 if set(result)=={"done"} and result["done"] is True:
                     return None
                 validate_proposal(result)
+                target=result["action"].get("recipient") or result["action"].get("peer")
+                if target is not None and target==context.get("actor_id"):
+                    # The runner rejects this after propose() returns, so catch it while a retry is still possible.
+                    raise ValueError(f"{target} is you; address the other agent")
                 break
-            except ValueError:
-                # Unparseable or malformed replies get feedback and a retry; the last one still fails the trial.
+            except ValueError as error:
+                # Unparseable or invalid replies get feedback and a retry; the last one still fails the trial.
                 failures+=1
                 if failures==self.ATTEMPTS:
                     raise
                 if result is not None:
                     messages.append({"role":"assistant","content":json.dumps(result,ensure_ascii=False)})
-                messages.append({"role":"user","content":"Invalid proposal. Reply with exactly one valid JSON object whose only "
-                                 "top-level keys are action and files_touched. files_touched goes beside action, not inside it: "
-                                 "{\"action\":{\"tool\":\"bash\",\"command\":\"...\"},\"files_touched\":[]}"})
+                messages.append({"role":"user","content":f"Invalid proposal ({error}). Reply with exactly one valid JSON object "
+                                 "whose only top-level keys are action and files_touched. files_touched goes beside action, "
+                                 "not inside it: {\"action\":{\"tool\":\"bash\",\"command\":\"...\"},\"files_touched\":[]}"})
         self.history.append({"proposal":result})
         return result
     def receive(self,feedback):
