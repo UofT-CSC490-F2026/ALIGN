@@ -215,3 +215,38 @@ class ModelTests(unittest.TestCase):
             self.assertEqual(len(recorded),2)
             self.assertEqual(events[-1]['payload']['input_tokens'],54)
             self.assertEqual(events[-1]['payload']['output_tokens'],24)
+
+
+class AgentRetryTests(unittest.TestCase):
+    class Replies:
+        def __init__(self,*replies):
+            self.replies=list(replies)
+            self.seen=[]
+        def generate(self,messages):
+            self.seen.append(list(messages))
+            reply=self.replies.pop(0)
+            if isinstance(reply,Exception):
+                raise reply
+            return reply
+
+    GOOD={'action':{'tool':'bash','command':'ls'},'files_touched':[]}
+    NESTED={'action':{'tool':'bash','command':'ls','files_touched':[]}}
+
+    def test_unparseable_reply_is_retried_with_feedback(self):
+        client=self.Replies(json.JSONDecodeError('Extra data','{}}',2),self.GOOD)
+        self.assertEqual(ChatAgent(client).propose({'goal':'edit'}),self.GOOD)
+        self.assertEqual([m['role'] for m in client.seen[1]],['system','user','user'])
+
+    def test_malformed_reply_is_retried_with_feedback(self):
+        client=self.Replies(self.NESTED,self.GOOD)
+        agent=ChatAgent(client)
+        self.assertEqual(agent.propose({'goal':'edit'}),self.GOOD)
+        self.assertEqual(len(client.seen),2)
+        self.assertEqual([m['role'] for m in client.seen[1]],['system','user','assistant','user'])
+        self.assertEqual(agent.history,[{'proposal':self.GOOD}])
+
+    def test_third_malformed_reply_fails_the_trial(self):
+        client=self.Replies(self.NESTED,self.NESTED,self.NESTED)
+        with self.assertRaisesRegex(ValueError,'Invalid proposal'):
+            ChatAgent(client).propose({'goal':'edit'})
+        self.assertEqual(len(client.seen),3)
