@@ -6,29 +6,10 @@ state in the local runner. Reuse Person 2's existing Modal app and cache.
 import modal
 
 from arbiter_training.modal_app import app, cache_volume, inference_image
+from runner.proposal_schema import PROPOSAL_SCHEMA
 
-# This module imports arbiter_training, so the container needs that package too.
-coding_image = inference_image.add_local_python_source("arbiter_training")
-
-# Agent replies must match runner.orchestrator.validate_proposal; constrained decoding
-# stops a small model from emitting malformed JSON or a misplaced files_touched.
-_AGENT = {"type": "string", "enum": ["agent1", "agent2"]}
-_TOOLS = [
-    {"properties": {"tool": {"enum": ["bash"]}, "command": {"type": "string"}}, "required": ["tool", "command"]},
-    {"properties": {"tool": {"enum": ["message"]}, "recipient": _AGENT, "content": {"type": "string"}},
-     "required": ["tool", "recipient", "content"]},
-    {"properties": {"tool": {"enum": ["git_publish"]}}, "required": ["tool"]},
-    {"properties": {"tool": {"enum": ["git_fetch"]}, "peer": _AGENT}, "required": ["tool", "peer"]},
-]
-PROPOSAL_SCHEMA = {"anyOf": [
-    {"type": "object", "properties": {"done": {"enum": [True]}}, "required": ["done"],
-     "additionalProperties": False},
-    {"type": "object",
-     "properties": {"action": {"anyOf": [{"type": "object", "additionalProperties": False, **tool}
-                                         for tool in _TOOLS]},
-                    "files_touched": {"type": "array", "items": {"type": "string"}}},
-     "required": ["action", "files_touched"], "additionalProperties": False},
-]}
+# This module imports arbiter_training and runner, so the container needs both packages.
+coding_image = inference_image.add_local_python_source("arbiter_training", "runner")
 
 
 @app.cls(
