@@ -27,9 +27,8 @@ def _fit(observation: dict, budget: int) -> dict:
                 leaves(value, found)
         return found
 
-    for _ in range(200):
-        if len(json.dumps(item, ensure_ascii=False)) <= budget:
-            break
+    # Each cut halves a string longer than 400 characters, so the loop ends.
+    while len(json.dumps(item, ensure_ascii=False)) > budget:
         # Goals are cut last: they are what the arbiter judges against.
         found = leaves({k: v for k, v in item.items() if k != "agent_goals"}, []) or leaves(item, [])
         if not found:
