@@ -3,7 +3,7 @@ name: ALIGN project coverage
 on:
   pull_request:
   push:
-    branches: [a5, final-project]
+    branches: [a5, final-project, main]
   workflow_dispatch:
 
 permissions:

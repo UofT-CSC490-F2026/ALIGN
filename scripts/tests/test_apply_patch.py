@@ -9,7 +9,7 @@ from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
-from runner.apply_patch import apply, main
+from runner.apply_patch import PatchError, apply, main
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -38,6 +38,21 @@ class ApplyPatchTests(unittest.TestCase):
                           "+    return value")
         self.assertEqual(apply(text), ["updated core.py (1 hunk(s))"])
         self.assertTrue(Path("core.py").read_text().startswith("def f():\n    value = 1\n    return value\n"))
+
+    def test_trailing_empty_hunk_does_not_repeat_edit(self):
+        path = Path("core.py")
+        before = path.read_text()
+        text = patch_text("*** Update File: core.py", "@@", " def f():", "+    # added", "@@")
+        self.assertEqual(apply(text), ["updated core.py (1 hunk(s))"])
+        self.assertEqual(path.read_text(), before.replace("def f():", "def f():\n    # added"))
+
+    def test_begin_marker_alone_has_no_file_sections(self):
+        with self.assertRaisesRegex(PatchError, "no file sections found"):
+            apply("*** Begin Patch")
+
+    def test_blank_line_before_first_file_header(self):
+        apply(patch_text("", "*** Add File: note.txt", "+hello"))
+        self.assertEqual(Path("note.txt").read_text(), "hello\n")
 
     def test_two_hunks_and_blank_context_lines(self):
         text = patch_text("*** Update File: core.py", "@@", "-    return 1", "+    return 10", "",

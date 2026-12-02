@@ -13,6 +13,7 @@ from unittest.mock import Mock, patch
 
 from runner import launch_experiments as launcher
 from runner.deadline import TrialDeadline
+from runner.event_writer import EventWriter
 from runner.launch_experiments import (HostedAgentClient, ModalAgentClient, atomic_json, digest,
                                        inspect_attempt, main, modal_factories, pin_images, trial_matrix)
 from runner.model_adapter import ChatAgent, ModelUnavailable
@@ -101,6 +102,17 @@ class LauncherTests(unittest.TestCase):
         call.get.side_effect = ValueError("Coding model context exceeds configured limit")
         with self.assertRaisesRegex(ModelUnavailable, "context exceeds"):
             client.generate([])
+
+    def test_modal_spawn_failure_preserves_error_and_marks_usage_unknown(self):
+        remote = Mock()
+        failure = RuntimeError("model unavailable at startup")
+        remote.generate.spawn.side_effect = failure
+        client = ModalAgentClient(remote, TrialDeadline(60), 10)
+        with self.assertRaises(RuntimeError) as raised:
+            client.generate([])
+        self.assertIs(raised.exception, failure)
+        self.assertFalse(client.usage_known)
+        remote.generate.spawn.return_value.cancel.assert_not_called()
 
     def test_modal_client_keeps_the_original_error_when_cancel_fails(self):
         call = Mock()
@@ -267,6 +279,19 @@ class ImageAndBundleTests(unittest.TestCase):
                 inspect_attempt(attempt, {**trial, "seed": 7}, False)
             with self.assertRaisesRegex(ValueError, "training variant"):
                 inspect_attempt(attempt, trial, True)
+
+    def test_live_attempt_accepts_matching_fine_tuned_bundle(self):
+        trial = {"task_key": "fixture", "seed": 42, "ablation": "sft"}
+        writer = EventWriter(task_key="fixture", seed=42, arbiter_condition="llm",
+                             agent_config={}, arbiter_config={"training": "sft"})
+        writer.finish("completed")
+        with TemporaryDirectory() as tmp:
+            attempt = Path(tmp)
+            run_dir = attempt / writer.run_key
+            bundle = run_dir / "bundle"
+            writer.write_bundle(run_dir / "events.jsonl", bundle)
+            self.assertEqual(inspect_attempt(attempt, trial, live=True), {
+                "status": "completed", "run_key": writer.run_key, "bundle": str(bundle.resolve())})
 
     def test_resume_keeps_or_retries_broken_attempts(self):
         with TemporaryDirectory() as tmp:
