@@ -28,11 +28,12 @@ def reply(content, finish="stop", usage=True):
     data = {"choices": [{"finish_reason": finish, "message": {"content": content}}]}
     if usage:
         data["usage"] = {"prompt_tokens": 20, "completion_tokens": 5}
-    return subprocess.CompletedProcess([], 0, stdout=json.dumps(data), stderr="")
+    return raw(json.dumps(data))
 
 
-def raw(text):
-    return subprocess.CompletedProcess([], 0, stdout=text, stderr="")
+def raw(text, status="200"):
+    """What `modal curl -s -w '\\n%{http_code}'` prints: the body, then the HTTP status on its own line."""
+    return f"{text}\n{status}"
 
 
 class LauncherTests(unittest.TestCase):
@@ -125,23 +126,25 @@ class HostedAgentClientTests(unittest.TestCase):
 
     def run_with(self, *outputs):
         client = self.client()
-        with patch.object(launcher.subprocess, "run", side_effect=list(outputs)) as run, \
+        with patch.object(launcher, "post", side_effect=list(outputs)) as post, \
              patch.object(launcher.time, "sleep") as sleep:
             result = client.generate([{"role": "user", "content": "hi"}])
-        return client, result, run, sleep
+        return client, result, post, sleep
 
     def test_reply_is_parsed_and_usage_counted(self):
-        client, result, run, _ = self.run_with(reply('{"done": true}'))
+        client, result, post, _ = self.run_with(reply('{"done": true}'))
         self.assertEqual(result, {"done": True})
         self.assertEqual((client.input_tokens, client.output_tokens, client.usage_known), (20, 5, True))
-        command = run.call_args.args[0]
+        command, body, _ = post.call_args.args
         self.assertEqual(command[1:4], ["-m", "modal", "curl"])
+        self.assertEqual(command[command.index("-w") + 1], "\n%{http_code}")
         self.assertIn("https://example.modal.direct/v1/chat/completions", command)
-        body = json.loads(run.call_args.kwargs["input"])
+        body = json.loads(body)
         self.assertEqual((body["model"], body["temperature"], body["max_tokens"]), ("deepseek", 0, 4000))
 
     def test_code_fences_are_removed(self):
-        for text in ('```json\n{"done": true}\n```', '```{"done": true}```', '```\n{"done": true}'):
+        for text in ('```json\n{"done": true}\n```', '```{"done": true}```', '```\n{"done": true}',
+                     '```json {"done": true}\n```', '```json\n{"done": true}\n```\nI am done.'):
             with self.subTest(text=text):
                 self.assertEqual(self.run_with(reply(text))[1], {"done": True})
 
@@ -150,47 +153,75 @@ class HostedAgentClientTests(unittest.TestCase):
         inner = json.dumps({"thought": "docs", "action": {"tool": "bash", "lines": lines}, "files_touched": []})
         self.assertEqual(self.run_with(reply("```json\n" + inner + "\n```"))[1]["action"]["lines"], lines)
 
-    def test_rate_limits_and_bad_output_are_retried_with_backoff(self):
-        busy = raw(json.dumps({"code": 429, "message": "slow down"}))
-        errored = raw(json.dumps({"error": {"message": "Model is overloaded"}}))
-        server = raw(json.dumps({"error": {"code": "503", "message": "x"}}))
-        client, result, run, sleep = self.run_with(
-            raw("not json"), subprocess.TimeoutExpired("modal", 1), busy, errored, server, reply('{"done": true}'))
+    def test_rate_limits_server_errors_and_bad_output_are_retried_with_backoff(self):
+        client, result, post, sleep = self.run_with(
+            raw("not json"), subprocess.TimeoutExpired("modal", 1), raw("", "000"), raw("{}", "429"),
+            raw('{"error": {"code": null, "message": "The server had an error"}}', "500"), reply('{"done": true}'))
         self.assertEqual(result, {"done": True})
-        self.assertEqual(run.call_count, 6)
+        self.assertEqual(post.call_count, 6)
         self.assertEqual([call.args[0] for call in sleep.call_args_list], [3, 6, 12, 24, 48])
 
     def test_persistent_failure_raises_without_a_last_sleep(self):
         client = self.client()
-        with patch.object(launcher.subprocess, "run", return_value=raw("not json")) as run, \
+        with patch.object(launcher, "post", return_value=raw("busy", "503")) as post, \
              patch.object(launcher.time, "sleep") as sleep:
-            with self.assertRaisesRegex(ModelUnavailable, "Hosted model request failed"):
+            with self.assertRaisesRegex(ModelUnavailable, "HTTP 503"):
                 client.generate([])
-        self.assertEqual((run.call_count, sleep.call_count), (6, 5))
+        self.assertEqual((post.call_count, sleep.call_count), (6, 5))
         self.assertFalse(client.usage_known)
 
-    def test_permanent_errors_fail_at_once(self):
-        for data in ({"error": {"message": "maximum context length is 131072 tokens", "code": 400}},
-                     {"choices": []}, [1, 2]):
-            with self.subTest(data=data):
-                with patch.object(launcher.subprocess, "run", return_value=raw(json.dumps(data))) as run, \
-                     patch.object(launcher.time, "sleep") as sleep:
-                    with self.assertRaises(ModelUnavailable):
+    def test_other_http_errors_and_empty_answers_fail_at_once(self):
+        cases = ((raw('{"error": {"message": "context too long, shorten it and try again"}}', "400"), "HTTP 400"),
+                 (raw('{"choices": []}'), "HTTP 200"), (raw("[1, 2]"), "HTTP 200"), ("", "HTTP 000"))
+        for output, message in cases:
+            with self.subTest(message=message, output=output):
+                # Empty output means modal printed nothing (no HTTP status): retried, then reported as 000.
+                attempts = [output] * 6 if output == "" else [output]
+                with patch.object(launcher, "post", side_effect=attempts) as post, \
+                     patch.object(launcher.time, "sleep"):
+                    with self.assertRaisesRegex(ModelUnavailable, message):
                         self.client().generate([])
-                self.assertEqual((run.call_count, sleep.call_count), (1, 0))
+                self.assertEqual(post.call_count, len(attempts))
 
     def test_cut_off_empty_and_non_object_replies_are_rejected(self):
         cases = ((reply('{"do', finish="length"), "cut off"), (reply(""), "Empty reply"),
                  (reply("[1]"), "Expected JSON object"))
         for output, message in cases:
             with self.subTest(message=message):
-                with patch.object(launcher.subprocess, "run", return_value=output):
+                with patch.object(launcher, "post", return_value=output):
                     with self.assertRaisesRegex(ValueError, message):
                         self.client().generate([])
 
     def test_missing_usage_is_recorded(self):
         client, _, _, _ = self.run_with(reply('{"done": true}', usage=False))
         self.assertFalse(client.usage_known)
+
+
+class PostTests(unittest.TestCase):
+    def test_returns_the_output(self):
+        echo = [sys.executable, "-c", "import sys; print(sys.stdin.read().upper(), end='')"]
+        self.assertEqual(launcher.post(echo, "hello", 30), "HELLO")
+
+    def test_timeout_stops_the_child_process_too(self):
+        with TemporaryDirectory() as tmp:
+            marker = Path(tmp) / "still-running"
+            child = f"import time; time.sleep(2); open({str(marker)!r}, 'w').close()"
+            parent = [sys.executable, "-c",
+                      f"import subprocess, sys; subprocess.call([sys.executable, '-c', {child!r}])"]
+            with self.assertRaises(subprocess.TimeoutExpired):
+                launcher.post(parent, "", 0.5)
+            import time
+            time.sleep(3)
+            self.assertFalse(marker.exists())
+
+    def test_windows_stops_the_process_tree_with_taskkill(self):
+        process = Mock(pid=42)
+        process.communicate.side_effect = [subprocess.TimeoutExpired("modal", 1), ("", "")]
+        with patch.object(launcher.subprocess, "Popen", return_value=process), \
+             patch.object(launcher.os, "name", "nt"), patch.object(launcher.subprocess, "run") as run:
+            with self.assertRaises(subprocess.TimeoutExpired):
+                launcher.post(["modal"], "", 1)
+        self.assertEqual(run.call_args.args[0], ["taskkill", "/T", "/F", "/PID", "42"])
 
 
 class ImageAndBundleTests(unittest.TestCase):
@@ -341,6 +372,10 @@ class MainTests(unittest.TestCase):
             with self.subTest(argv=argv[4:]):
                 with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
                     main(argv)
+
+    def test_agent_context_must_leave_room_for_the_reply(self):
+        with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            main(self.base("--agent-context", "4000"))
 
     def test_repeated_values_are_rejected(self):
         with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):

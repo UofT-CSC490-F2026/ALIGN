@@ -40,6 +40,8 @@ class OutcomeTests(unittest.TestCase):
         row = trial_row(trial(), "ds-sft-160")
         self.assertEqual((row["task"], row["pair"], row["setup"], row["label"]), ("task2956", "f1-f2", "sft", "ds-sft-160"))
         self.assertEqual((row["steps"], row["most_agent_steps"], row["withheld"]), (2, 1, 1))
+        stale = trial(last_result={"outcome": "cancelled", "output": "stale branch"})
+        self.assertEqual(trial_row(stale, "x")["withheld"], 1)
         self.assertEqual(row["decisions"], {"continue": 1, "query": 1})
         self.assertEqual(trial_row(trial(condition="none", training="none", proposals=()), "x")["setup"], "none")
 
@@ -51,6 +53,8 @@ class OutcomeTests(unittest.TestCase):
         conflict = trial(tests=(), end={"status": "completed", "merge_status": "conflicts"})
         self.assertEqual(outcome(trial_row(conflict, "x")), "conflict")
         self.assertEqual(outcome(trial_row(trial(tests=()), "x")), "harness_error")
+        escalated = trial(tests=(), end={"status": "completed", "termination_reason": "escalated"})
+        self.assertEqual(outcome(trial_row(escalated, "x")), "escalated")
 
     def test_failures(self):
         timeout = {"status": "failed", "failure_reason": "TimeoutError"}
@@ -73,13 +77,17 @@ class OutcomeTests(unittest.TestCase):
                                       at="2026-12-01T23:00:00Z"), "b")
         self.assertEqual(latest([newer_crash, older_crash]), [newer_crash])
 
+    def test_setups_in_one_folder_stay_separate(self):
+        rows = [trial_row(trial(condition="none", training="none"), "run1"), trial_row(trial(), "run1")]
+        self.assertEqual(sorted(row["setup"] for row in latest(rows)), ["none", "sft"])
+
     def test_table(self):
         rows = [trial_row(trial(), "a"), trial_row(trial(tests=("passed", "failed")), "b"),
                 trial_row(trial(tests=(), end={"status": "failed", "failure_reason": "ValueError"}), "c"),
                 trial_row(trial(condition="none", training="none", proposals=()), "d")]
         lines = table(rows).splitlines()
-        self.assertEqual(lines[2], "| none | 1 | 1 | 0 | 0 | 0 | 0 | 0 | - |")
-        self.assertEqual(lines[3], "| sft | 2 | 1 | 1 | 0 | 0 | 0 | 1 | 50% |")
+        self.assertEqual(lines[2], "| none | 1 | 1 | 0 | 0 | 0 | 0 | 0 | 0 | - |")
+        self.assertEqual(lines[3], "| sft | 2 | 1 | 1 | 0 | 0 | 0 | 0 | 1 | 50% |")
         self.assertEqual(len(lines), 4)
 
 

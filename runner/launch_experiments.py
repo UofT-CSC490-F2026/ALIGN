@@ -7,9 +7,11 @@ import argparse
 from contextlib import nullcontext
 import hashlib
 import json
+import os
 from pathlib import Path
 import random
 import re
+import signal
 import subprocess
 import sys
 import time
@@ -30,25 +32,47 @@ CONDITIONS = {
 DEFAULT_MODEL = "Qwen/Qwen3.8-27B"
 DEFAULT_REVISION = "37561816e66b5b9153b1b64c10968c18c1e6f4a0"
 DEFAULT_ADAPTER = "/checkpoints/runner-contract-reviewed-60steps-20261125/adapter"
-RETRY_CODES = {"429", "500", "502", "503", "504"}
-RETRY_WORDS = ("rate limit", "overload", "unavailable", "timed out", "try again")
+AGENT_MAX_TOKENS = 4000
+# "000" means curl got no HTTP response at all.
+RETRY_STATUS = {"000", "429", "500", "502", "503", "504"}
+FENCE = re.compile(r"```[A-Za-z0-9_-]*\s*")
 
 
-def retryable(data):
-    """No answer, a rate limit or a server error is worth retrying; a 4xx error such as a full context is not."""
-    if data is None:
-        return True
-    if not isinstance(data, dict) or "choices" in data:
-        return False
-    error = data.get("error")
-    code = error.get("code", data.get("code")) if isinstance(error, dict) else data.get("code")
-    return str(code) in RETRY_CODES or any(word in json.dumps(data).lower() for word in RETRY_WORDS)
+def retryable(status, data):
+    """No response, a rate limit or a server error is retried; any other HTTP error, such as a full context (400), is not."""
+    return status in RETRY_STATUS or (status == "200" and data is None)
+
+
+def post(command, body, timeout):
+    """Run one request in its own process group, so a timeout also stops the curl that `modal curl` starts."""
+    process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                               stderr=subprocess.DEVNULL, text=True, start_new_session=True)
+    try:
+        return process.communicate(body, timeout=timeout)[0]
+    except subprocess.TimeoutExpired:
+        if os.name == "nt":
+            subprocess.run(["taskkill", "/T", "/F", "/PID", str(process.pid)], capture_output=True)
+        else:
+            os.killpg(process.pid, signal.SIGKILL)
+        process.communicate()
+        raise
+
+
+def unfence(text):
+    """Remove one outer markdown fence; fences inside JSON strings stay, since JSON strings hold no raw newlines."""
+    if not text.startswith("```"):
+        return text
+    text = text[FENCE.match(text).end():]
+    close = text.find("\n```")
+    if close >= 0:
+        return text[:close].strip()
+    return (text.rstrip()[:-3] if text.rstrip().endswith("```") else text).strip()
 
 
 class ModalAgentClient:
     """ChatAgent-compatible client with independent token accounting."""
 
-    def __init__(self, remote_model, deadline, timeout, max_tokens=4000):
+    def __init__(self, remote_model, deadline, timeout, max_tokens=AGENT_MAX_TOKENS):
         self.remote_model = remote_model
         self.deadline = deadline
         self.timeout = timeout
@@ -94,7 +118,7 @@ class HostedAgentClient:
     so no proxy token is read or stored by the runner.
     """
 
-    def __init__(self, endpoint, model, deadline, timeout, max_tokens=4000):
+    def __init__(self, endpoint, model, deadline, timeout, max_tokens=AGENT_MAX_TOKENS):
         self.endpoint, self.model = endpoint.rstrip("/") + "/v1/chat/completions", model
         self.deadline, self.timeout, self.max_tokens = deadline, timeout, max_tokens
         self.input_tokens = self.output_tokens = 0
@@ -103,24 +127,27 @@ class HostedAgentClient:
     def generate(self, messages):
         body = json.dumps({"model": self.model, "messages": messages, "temperature": 0,
                            "max_tokens": self.max_tokens})
-        data = None
+        # -w appends the HTTP status on its own line; -s alone would hide it.
+        command = [sys.executable, "-m", "modal", "curl", "-s", "-w", "\n%{http_code}", self.endpoint,
+                   "-H", "Content-Type: application/json", "-d", "@-"]
         for attempt in range(6):
-            wait = self.deadline.remaining(self.timeout)
             try:
-                done = subprocess.run(
-                    [sys.executable, "-m", "modal", "curl", "-s", self.endpoint,
-                     "-H", "Content-Type: application/json", "-d", "@-"],
-                    input=body, capture_output=True, text=True, timeout=wait)
-                data = json.loads(done.stdout)
-            except (subprocess.TimeoutExpired, json.JSONDecodeError):
+                output = post(command, body, self.deadline.remaining(self.timeout))
+            except subprocess.TimeoutExpired:
+                output = "\n000"
+            reply, _, status = output.rstrip("\n").rpartition("\n")
+            status = status.strip() or "000"
+            try:
+                data = json.loads(reply)
+            except json.JSONDecodeError:
                 data = None
-            if not retryable(data) or attempt == 5:
+            if not retryable(status, data) or attempt == 5:
                 break
             # Rate limits and server errors: back off and try again within the trial deadline.
             time.sleep(self.deadline.remaining(min(60, 3 * 2 ** attempt)))
-        if not isinstance(data, dict) or not data.get("choices"):
+        if status != "200" or not isinstance(data, dict) or not data.get("choices"):
             self.usage_known = False
-            raise ModelUnavailable("Hosted model request failed: " + json.dumps(data)[:200])
+            raise ModelUnavailable(f"Hosted model request failed (HTTP {status}): {reply[:200]}")
         usage = data.get("usage") or {}
         prompt, completion = usage.get("prompt_tokens"), usage.get("completion_tokens")
         if type(prompt) is int and type(completion) is int:
@@ -132,14 +159,7 @@ class HostedAgentClient:
         text = (choice.get("message") or {}).get("content") or ""
         if choice.get("finish_reason") != "stop":
             raise ValueError("Incomplete coding model response: the reply was cut off; use a shorter thought and command")
-        text = text.strip()
-        if text.startswith("```"):
-            # Remove one outer fence and its language tag; fences inside the JSON stay.
-            text = text[3:-3] if text.endswith("```") else text[3:]
-            tag, newline, rest = text.partition("\n")
-            if newline and not tag.strip().startswith(("{", "[")):
-                text = rest
-            text = text.strip()
+        text = unfence(text.strip())
         if not text:
             raise ValueError("Empty reply: answer with the JSON object in the message content, not only in reasoning")
         decision = strict_json(text)
@@ -337,8 +357,8 @@ def main(argv=None):
         if set(ablations) - CONDITIONS.keys() or min(seeds) < 0:
             raise ValueError("Unknown ablation or negative seed")
         if min(args.max_steps, args.max_trials, args.model_timeout,
-               args.tool_timeout, args.trial_timeout) < 1 or args.agent_context <= 1024:
-            raise ValueError("Limits must be positive and agent context must exceed 1024")
+               args.tool_timeout, args.trial_timeout) < 1 or args.agent_context <= AGENT_MAX_TOKENS:
+            raise ValueError(f"Limits must be positive and agent context must exceed the {AGENT_MAX_TOKENS}-token reply budget")
         if args.limit is not None and args.limit < 1:
             raise ValueError("Task limit must be positive")
         if args.retry_failed and not args.resume:

@@ -15,40 +15,42 @@ class PatchError(ValueError):
     pass
 
 
-def find(lines, block, start):
-    """Where block occurs, searching from start first: exact lines, then ignoring trailing, then all spacing."""
+def find(lines, block, start, wrap=True):
+    """Where block occurs from start (then from the top, if wrap): exact lines, then ignoring trailing, then all spacing."""
     if not block:
         return start
+    order = [*range(start, len(lines) - len(block) + 1), *(range(0, start) if wrap else ())]
     for normalize in (lambda line: line, str.rstrip, str.strip):
         target = [normalize(line) for line in block]
-        for begin in [*range(start, len(lines) - len(block) + 1), *range(0, start)]:
+        for begin in order:
             if [normalize(line) for line in lines[begin:begin + len(block)]] == target:
                 return begin
     return -1
 
 
 def hunks(body):
-    groups, current = [], []
+    """Split a file section into (anchors, lines). Text after @@, such as `@@ def g():`, names a line the hunk follows."""
+    groups, anchors, current = [], [], []
     for line in body:
         if line.startswith("@@"):
             if current:
-                groups.append(current)
-            current = []
+                groups.append((anchors, current))
+                anchors, current = [], []
+            if line[2:].strip():
+                anchors.append(line[2:].strip())
         else:
             current.append(line)
     if current:
-        groups.append(current)
+        groups.append((anchors, current))
     return groups
 
 
-def update(path, body):
-    if not os.path.exists(path):
-        raise PatchError(f"file not found: {path}")
-    with open(path, encoding="utf-8") as stream:
-        lines = stream.read().split("\n")
+def updated(path, text, body):
+    """Return the file text with every hunk applied, and the number of hunks."""
+    lines = text.split("\n")
     groups = hunks(body)
     position = 0
-    for number, hunk in enumerate(groups, 1):
+    for number, (anchors, hunk) in enumerate(groups, 1):
         steps = []
         for line in hunk:
             if line == "":
@@ -60,8 +62,14 @@ def update(path, body):
                 raise PatchError(f"{path}: hunk {number}: every line must start with ' ', '-' or '+': {line[:60]!r}")
         while steps and steps[-1] == (" ", ""):
             steps.pop()
+        start, wrap = position, True
+        for anchor in anchors:
+            found = find(lines, [anchor], start, wrap)
+            if found < 0:
+                raise PatchError(f"{path}: hunk {number}: could not find the line {anchor!r}")
+            start, wrap = found + 1, False
         old = [text for kind, text in steps if kind != "+"]
-        at = find(lines, old, position)
+        at = find(lines, old, start, wrap)
         if at < 0:
             raise PatchError(f"{path}: hunk {number}: could not find these lines in the file:\n" + "\n".join(old[:8]))
         # Context lines keep the file's own text, so a context line typed with the wrong
@@ -77,9 +85,7 @@ def update(path, body):
                 new.append(text)
         lines[at:at + len(old)] = new
         position = at + len(new)
-    with open(path, "w", encoding="utf-8") as stream:
-        stream.write("\n".join(lines))
-    return f"updated {path} ({len(groups)} hunk(s))"
+    return "\n".join(lines), len(groups)
 
 
 def sections(text):
@@ -108,20 +114,38 @@ def sections(text):
 
 
 def apply(text):
-    messages = []
+    """Apply every file section, writing nothing unless all of them succeed."""
+    staged, messages = {}, []
+
+    def current(path):
+        if path in staged and staged[path] is not None:
+            return staged[path]
+        if path in staged or not os.path.exists(path):
+            raise PatchError(f"file not found: {path}")
+        with open(path, encoding="utf-8") as stream:
+            return stream.read()
+
     for header, body in sections(text):
         kind, path = header.split(":", 1)
         path = path.strip()
         if kind == "*** Add File":
-            os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
-            with open(path, "w", encoding="utf-8") as stream:
-                stream.write("\n".join(line[1:] if line.startswith("+") else line for line in body).rstrip("\n") + "\n")
+            staged[path] = "\n".join(line[1:] if line.startswith("+") else line for line in body).rstrip("\n") + "\n"
             messages.append(f"added {path}")
         elif kind == "*** Delete File":
-            os.remove(path)
+            current(path)
+            staged[path] = None
             messages.append(f"deleted {path}")
         else:
-            messages.append(update(path, body))
+            staged[path], count = updated(path, current(path), body)
+            messages.append(f"updated {path} ({count} hunk(s))")
+    for path, content in staged.items():
+        if content is None:
+            if os.path.exists(path):
+                os.remove(path)
+            continue
+        os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+        with open(path, "w", encoding="utf-8") as stream:
+            stream.write(content)
     return messages
 
 

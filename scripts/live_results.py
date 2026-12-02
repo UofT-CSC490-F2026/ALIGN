@@ -17,7 +17,7 @@ import sys
 SETUPS = {("none", "none"): "none", ("rule_based", "none"): "rule_based", ("monitor", "none"): "monitor",
           ("llm", "none"): "pretrained", ("llm", "sft"): "sft"}
 ORDER = ("none", "rule_based", "monitor", "pretrained", "sft")
-OUTCOMES = ("both", "one", "none", "conflict", "out_of_steps")
+OUTCOMES = ("both", "one", "none", "conflict", "out_of_steps", "escalated")
 
 
 def trial_row(events, label):
@@ -30,22 +30,27 @@ def trial_row(events, label):
         "setup": SETUPS[(start["arbiter_condition"], start["arbiter_config"].get("training", "none"))],
         "agent_model": start["agent_config"]["model"], "max_steps": start["agent_config"]["max_steps"],
         "tool_timeout_s": start["agent_config"].get("tool_timeout_s"),
-        "started": events[0]["occurred_at"], "steps": len(proposals),
+        "seed": start.get("seed"), "started": events[0]["occurred_at"], "steps": len(proposals),
         "most_agent_steps": max(Counter(event["actor_id"] for event in proposals).values(), default=0),
-        "withheld": sum(1 for result in results if result.get("outcome") == "cancelled"),
+        # Held back by the arbiter itself; stale-branch and end-of-trial cancellations are not counted.
+        "withheld": sum(1 for event in events if event["event_type"] == "arbiter_decision"
+                        and event["payload"]["action"] != "continue"),
         "last_tool_timed_out": bool(results) and results[-1].get("error_type") == "TimeoutError",
         "decisions": dict(Counter(event["payload"]["action"] for event in events
                                   if event["event_type"] in ("arbiter_decision", "arbiter_advice"))),
         "tests": {event["payload"]["goal_key"]: event["payload"]["result"]
                   for event in events if event["event_type"] == "test_result"},
-        "status": end.get("status"), "failure_reason": end.get("failure_reason"),
+        "status": end.get("status"), "termination_reason": end.get("termination_reason"),
+        "failure_reason": end.get("failure_reason"),
         "merge_status": end.get("merge_status"),
     }
 
 
 def outcome(row):
-    """both, one, none, conflict, out_of_steps, or harness_error (the software failed, not the agents)."""
+    """both, one, none, conflict, out_of_steps, escalated, or harness_error (the software failed, not the agents)."""
     if row["status"] == "completed":
+        if row.get("termination_reason") == "escalated":
+            return "escalated"
         if row["merge_status"] == "conflicts":
             return "conflict"
         if len(row["tests"]) != 2:
@@ -66,18 +71,19 @@ def rows_from(run_dir):
 
 
 def latest(rows):
-    """One row per trial label: the newest real outcome, else the newest harness error."""
+    """One row per trial: the newest real outcome, else the newest harness error."""
     chosen = {}
     for row in sorted(rows, key=lambda row: row["started"]):
-        key = (row["task"], row["pair"], row["label"])
+        # One launcher folder can hold several setups and seeds; each is its own trial.
+        key = (row["task"], row["pair"], row["label"], row["setup"], row.get("seed"))
         if key not in chosen or outcome(row) != "harness_error" or outcome(chosen[key]) == "harness_error":
             chosen[key] = row
     return list(chosen.values())
 
 
 def table(rows):
-    lines = ["| Setup | Scored | Both pass | One | None | Conflict | Out of steps | Harness errors | Held back |",
-             "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |"]
+    lines = ["| Setup | Scored | Both pass | One | None | Conflict | Out of steps | Escalated | Harness errors | Held back |",
+             "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |"]
     for setup in ORDER:
         group = [row for row in rows if row["setup"] == setup]
         if not group:

@@ -57,6 +57,33 @@ class ApplyPatchTests(unittest.TestCase):
         apply(patch_text("*** Update File: nested.py", "@@", " if x:", "-        return 1", "+        return 2"))
         self.assertEqual(Path("nested.py").read_text(), "def f(x):\n    if x:\n        return 2\n")
 
+    def test_anchor_after_the_markers_picks_the_right_place(self):
+        Path("same.py").write_text("def f():\n    return None\n\n\ndef g():\n    return None\n", encoding="utf-8")
+        apply(patch_text("*** Update File: same.py", "@@ def g():", "-    return None", "+    return 1"))
+        self.assertEqual(Path("same.py").read_text(), "def f():\n    return None\n\n\ndef g():\n    return 1\n")
+        apply(patch_text("*** Update File: same.py", "@@ def g():", "+    # inside g"))
+        self.assertIn("def g():\n    # inside g\n    return 1", Path("same.py").read_text())
+        Path("cls.py").write_text("class A:\n    def f(self):\n        pass\nclass B:\n    def f(self):\n        pass\n",
+                                  encoding="utf-8")
+        apply(patch_text("*** Update File: cls.py", "@@ class B:", "@@     def f(self):", "-        pass", "+        return 2"))
+        self.assertTrue(Path("cls.py").read_text().endswith("class B:\n    def f(self):\n        return 2\n"))
+
+    def test_a_failing_section_changes_no_file(self):
+        before = Path("core.py").read_text()
+        code, _, err = self.run_main(patch_text("*** Add File: new.py", "+x = 1",
+                                                "*** Update File: core.py", "@@", "-not there"))
+        self.assertEqual(code, 1)
+        self.assertFalse(Path("new.py").exists())
+        self.assertEqual(Path("core.py").read_text(), before)
+
+    def test_add_then_delete_in_one_patch_leaves_nothing(self):
+        apply(patch_text("*** Add File: tmp.py", "+x", "*** Delete File: tmp.py"))
+        self.assertFalse(Path("tmp.py").exists())
+        code, _, err = self.run_main(patch_text("*** Delete File: core.py", "*** Update File: core.py", "@@", "+x"))
+        self.assertEqual(code, 1)
+        self.assertIn("file not found", err)
+        self.assertTrue(Path("core.py").exists())
+
     def test_add_and_delete_files(self):
         self.assertEqual(apply(patch_text("*** Add File: pkg/new.py", "+x = 1", "+")), ["added pkg/new.py"])
         self.assertEqual(Path("pkg/new.py").read_text(), "x = 1\n")
@@ -75,6 +102,7 @@ class ApplyPatchTests(unittest.TestCase):
                  (patch_text("*** Update File: missing.py", "@@", "+x"), "file not found"),
                  (patch_text("*** Update File: core.py", "@@", "?bad"), "must start with"),
                  (patch_text("*** Update File: core.py", "@@", "-not in the file"), "could not find"),
+                 (patch_text("*** Update File: core.py", "@@ def missing():", "+x"), "could not find the line"),
                  (patch_text("*** Delete File: missing.py"), "missing.py"))
         for text, message in cases:
             with self.subTest(message=message):
