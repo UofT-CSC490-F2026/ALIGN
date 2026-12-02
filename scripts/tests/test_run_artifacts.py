@@ -34,6 +34,12 @@ class RunArtifactTests(unittest.TestCase):
             runpy.run_path(mod.__file__, run_name="__main__")
         return json.loads(output.getvalue())
 
+    def test_unicode_line_separators_inside_an_event_are_not_line_breaks(self):
+        self.fixture[1]["payload"]["note"] = "output a\u2028b\u2029c\x85d"
+        raw = "".join(json.dumps(e, ensure_ascii=False) + "\n" for e in self.fixture).encode("utf-8")
+        events, _ = mod.load_events(raw)
+        self.assertEqual(events[1]["payload"]["note"], "output a\u2028b\u2029c\x85d")
+
     def test_invalid_uuid_and_observation_timestamp(self):
         self.fixture[0]["observed_at"] = "invalidZ"
         with self.assertRaisesRegex(ValueError, "Invalid timestamp"):

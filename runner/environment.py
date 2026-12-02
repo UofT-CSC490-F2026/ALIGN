@@ -59,7 +59,7 @@ class DockerEnvironment:
             for actor in ACTORS:
                 name = "align-"+uuid4().hex
                 self.containers[actor] = name
-                self._docker(isolated_run_args(name, image, lifetime="3600"), timeout=60, check=True)
+                self._docker(isolated_run_args(name, image, lifetime="14400"), timeout=60, check=True)
                 if self._exec(actor,"git rev-parse HEAD",check=True).stdout.strip()!=base_commit:
                     raise ValueError("Task image base commit mismatch")
                 if self._exec(actor,"git status --porcelain",check=True).stdout.strip():

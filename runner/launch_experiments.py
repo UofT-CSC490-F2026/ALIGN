@@ -7,13 +7,18 @@ import argparse
 from contextlib import nullcontext
 import hashlib
 import json
+import os
 from pathlib import Path
+import random
 import re
+import signal
 import subprocess
+import sys
+import time
 
 from runner.cli import run
 from runner.cooperbench_adapter import installed_revision
-from runner.model_adapter import ChatAgent, strict_json
+from runner.model_adapter import ChatAgent, ModelUnavailable, strict_json
 from runner.task_loader import cooperbench_identity, load_tasks
 from scripts.run_artifacts import load_events, verify_bundle
 
@@ -27,12 +32,64 @@ CONDITIONS = {
 DEFAULT_MODEL = "Qwen/Qwen3.8-27B"
 DEFAULT_REVISION = "37561816e66b5b9153b1b64c10968c18c1e6f4a0"
 DEFAULT_ADAPTER = "/checkpoints/runner-contract-reviewed-60steps-20261125/adapter"
+AGENT_MAX_TOKENS = 4000
+# "000" means curl got no HTTP response at all.
+RETRY_STATUS = {"000", "429", "500", "502", "503", "504"}
+FENCE = re.compile(r"```[A-Za-z0-9_-]*\s*")
+
+
+def pause(seconds):
+    """Wait between retries. Tests replace this, not time.sleep, which other threads also use."""
+    time.sleep(seconds)
+
+
+def harness_commit():
+    """The commit this code runs from, with -dirty when files differ from it; None outside a Git checkout."""
+    root = Path(__file__).resolve().parent.parent
+    try:
+        commit, status = (subprocess.run(["git", *command], cwd=root, capture_output=True, text=True,
+                                         timeout=10, check=True).stdout.strip()
+                          for command in (["rev-parse", "HEAD"], ["status", "--porcelain"]))
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return commit + ("-dirty" if status else "")
+
+
+def retryable(status, data):
+    """No response, a rate limit or a server error is retried; any other HTTP error, such as a full context (400), is not."""
+    return status in RETRY_STATUS or (status == "200" and data is None)
+
+
+def post(command, body, timeout):
+    """Run one request in its own process group, so a timeout also stops the curl that `modal curl` starts."""
+    process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                               stderr=subprocess.DEVNULL, text=True, start_new_session=True)
+    try:
+        return process.communicate(body, timeout=timeout)[0]
+    except subprocess.TimeoutExpired:
+        if os.name == "nt":
+            subprocess.run(["taskkill", "/T", "/F", "/PID", str(process.pid)], capture_output=True)
+        else:
+            os.killpg(process.pid, signal.SIGKILL)
+        process.communicate()
+        raise
+
+
+def unfence(text):
+    """Remove one outer markdown fence; fences inside JSON strings stay, since JSON strings hold no raw newlines."""
+    if not text.startswith("```"):
+        return text
+    text = text[FENCE.match(text).end():]
+    close = text.find("\n```")
+    if close >= 0:
+        return text[:close].strip()
+    return (text.rstrip()[:-3] if text.rstrip().endswith("```") else text).strip()
 
 
 class ModalAgentClient:
     """ChatAgent-compatible client with independent token accounting."""
 
-    def __init__(self, remote_model, deadline, timeout, max_tokens=1024):
+    def __init__(self, remote_model, deadline, timeout, max_tokens=AGENT_MAX_TOKENS):
         self.remote_model = remote_model
         self.deadline = deadline
         self.timeout = timeout
@@ -47,13 +104,15 @@ class ModalAgentClient:
             call = self.remote_model.generate.spawn(messages, self.max_tokens)
             result = call.get(timeout=self.deadline.remaining(self.timeout))
             self.deadline.remaining()
-        except Exception:
+        except Exception as error:
             self.usage_known = False
             if call is not None:
                 try:
                     call.cancel()
                 except Exception:
                     pass
+            if isinstance(error, ValueError) and "context exceeds" in str(error):
+                raise ModelUnavailable(str(error)) from error
             raise
         prompt, completion = result.get("prompt_tokens"), result.get("completion_tokens")
         if type(prompt) is int and type(completion) is int and min(prompt, completion) >= 0:
@@ -62,8 +121,65 @@ class ModalAgentClient:
         else:
             self.usage_known = False
         if result.get("finish_reason") != "stop":
-            raise ValueError("Incomplete coding model response")
+            raise ValueError("Incomplete coding model response: the reply was cut off before the JSON closed; use a shorter thought and a shorter command")
         decision = strict_json(result["text"])
+        if not isinstance(decision, dict):
+            raise ValueError("Expected JSON object")
+        return decision
+
+
+class HostedAgentClient:
+    """ChatAgent-compatible client for a Modal Model API endpoint.
+
+    Requests go through `modal curl`, which signs them with the local Modal login,
+    so no proxy token is read or stored by the runner.
+    """
+
+    def __init__(self, endpoint, model, deadline, timeout, max_tokens=AGENT_MAX_TOKENS):
+        self.endpoint, self.model = endpoint.rstrip("/") + "/v1/chat/completions", model
+        self.deadline, self.timeout, self.max_tokens = deadline, timeout, max_tokens
+        self.input_tokens = self.output_tokens = 0
+        self.usage_known = True
+
+    def generate(self, messages):
+        body = json.dumps({"model": self.model, "messages": messages, "temperature": 0,
+                           "max_tokens": self.max_tokens})
+        # -w appends the HTTP status on its own line; -s alone would hide it.
+        command = [sys.executable, "-m", "modal", "curl", "-s", "-w", "\n%{http_code}", self.endpoint,
+                   "-H", "Content-Type: application/json", "-d", "@-"]
+        for attempt in range(6):
+            try:
+                output = post(command, body, self.deadline.remaining(self.timeout))
+            except subprocess.TimeoutExpired:
+                output = "\n000"
+            reply, _, status = output.rstrip("\n").rpartition("\n")
+            status = status.strip() or "000"
+            try:
+                data = json.loads(reply)
+            except json.JSONDecodeError:
+                data = None
+            if not retryable(status, data) or attempt == 5:
+                break
+            # Rate limits and server errors: back off and try again within the trial deadline.
+            pause(self.deadline.remaining(min(60, 3 * 2 ** attempt)))
+        if status != "200" or not isinstance(data, dict) or not data.get("choices"):
+            self.usage_known = False
+            raise ModelUnavailable(f"Hosted model request failed (HTTP {status}): {reply[:200]}")
+        usage = data.get("usage") or {}
+        prompt, completion = usage.get("prompt_tokens"), usage.get("completion_tokens")
+        if type(prompt) is int and type(completion) is int:
+            self.input_tokens += prompt
+            self.output_tokens += completion
+        else:
+            self.usage_known = False
+        choice = data["choices"][0]
+        text = (choice.get("message") or {}).get("content") or ""
+        if choice.get("finish_reason") != "stop":
+            raise ValueError("Incomplete coding model response: the reply was cut off; use a shorter thought and command")
+        text = unfence(text.strip())
+        if not text:
+            raise ValueError("Empty reply: answer with the JSON object in the message content, not only in reasoning")
+        decision = strict_json(text)
         if not isinstance(decision, dict):
             raise ValueError("Expected JSON object")
         return decision
@@ -187,13 +303,21 @@ def execute_matrix(args, plan, root, images, agent_factory=None, arbiter_factory
 
 
 def modal_factories(args, ablations):
+    def hosted_agent(config, deadline):
+        return ChatAgent(HostedAgentClient(args.agent_endpoint, args.agent_model, deadline, config.model_timeout))
+
+    needs_arbiter = any(CONDITIONS[a][0] in {"llm", "monitor"} for a in ablations)
+    if args.agent_endpoint and not needs_arbiter:
+        # Hosted agent and no model arbiter: nothing runs on our GPUs, so no Modal app is needed.
+        return nullcontext(), hosted_agent, None
     # Lazy imports keep planning and mocks independent of Modal and GPU packages.
     from arbiter_training.inference import ModalArbiter
     from arbiter_training.modal_app import ArbiterModel, app
-    from runner.modal_models import CodingModel
-
-    coding = CodingModel(model_id=args.agent_model, revision=args.agent_revision,
-                         context_length=args.agent_context)
+    coding = None
+    if not args.agent_endpoint:
+        from runner.modal_models import CodingModel
+        coding = CodingModel(model_id=args.agent_model, revision=args.agent_revision,
+                             context_length=args.agent_context)
     arbiters = {}
     for ablation in ablations:
         condition, training = CONDITIONS[ablation]
@@ -201,16 +325,17 @@ def modal_factories(args, ablations):
             adapter = args.checkpoint if training == "sft" else ""
             remote = ArbiterModel.with_options(max_containers=1)(
                 model_name="qwen", adapter_path=adapter)
+            # An unparseable arbiter reply becomes a query (marked invalid_model_output) instead of ending the trial.
             arbiters[training] = ModalArbiter(
-                model="qwen", adapter_path=adapter, remote_model=remote)
+                model="qwen", adapter_path=adapter, remote_model=remote, invalid_policy="query")
 
-    def agent_factory(config, deadline):
+    def modal_agent(config, deadline):
         return ChatAgent(ModalAgentClient(coding, deadline, config.model_timeout))
 
     def arbiter_factory(config):
         return arbiters[config.training]
 
-    return app.run(), agent_factory, arbiter_factory
+    return app.run(), hosted_agent if args.agent_endpoint else modal_agent, arbiter_factory
 
 
 def main(argv=None):
@@ -231,6 +356,7 @@ def main(argv=None):
                         help="With --resume, explicitly retry failed/incomplete trials")
     parser.add_argument("--images")
     parser.add_argument("--dataset-dir")
+    parser.add_argument("--agent-endpoint", help="Modal Model API service URL; the coding agent is then hosted, not loaded on our GPUs")
     parser.add_argument("--agent-model", default=DEFAULT_MODEL)
     parser.add_argument("--agent-revision", default=DEFAULT_REVISION)
     parser.add_argument("--agent-context", type=int, default=32768)
@@ -248,8 +374,8 @@ def main(argv=None):
         if set(ablations) - CONDITIONS.keys() or min(seeds) < 0:
             raise ValueError("Unknown ablation or negative seed")
         if min(args.max_steps, args.max_trials, args.model_timeout,
-               args.tool_timeout, args.trial_timeout) < 1 or args.agent_context <= 1024:
-            raise ValueError("Limits must be positive and agent context must exceed 1024")
+               args.tool_timeout, args.trial_timeout) < 1 or args.agent_context <= AGENT_MAX_TOKENS:
+            raise ValueError(f"Limits must be positive and agent context must exceed the {AGENT_MAX_TOKENS}-token reply budget")
         if args.limit is not None and args.limit < 1:
             raise ValueError("Task limit must be positive")
         if args.retry_failed and not args.resume:
@@ -265,9 +391,13 @@ def main(argv=None):
         if args.live:
             if not args.images or not args.dataset_dir or not Path(args.dataset_dir).is_dir():
                 raise ValueError("Live runs need --images and a local --dataset-dir")
-            if not re.fullmatch(r"[0-9a-f]{40}", args.agent_revision):
+            if args.agent_endpoint:
+                if not args.agent_endpoint.startswith("https://"):
+                    raise ValueError("Agent endpoint must be an https URL")
+                args.agent_revision = "hosted"
+            elif not re.fullmatch(r"[0-9a-f]{40}", args.agent_revision):
                 raise ValueError("Use a pinned 40-character HF model revision")
-            if args.agent_model != DEFAULT_MODEL and args.agent_revision == DEFAULT_REVISION:
+            elif args.agent_model != DEFAULT_MODEL and args.agent_revision == DEFAULT_REVISION:
                 raise ValueError("Supply the coding model's own revision")
             if "sft" in ablations and not args.checkpoint.startswith("/checkpoints/"):
                 raise ValueError("SFT checkpoint must be a path on the Modal checkpoint volume")
@@ -277,9 +407,10 @@ def main(argv=None):
         parser.error(str(error))
 
     plan = {
-        "schema_version": 1, "mode": "live" if args.live else "mock",
+        "schema_version": 1, "mode": "live" if args.live else "mock", "harness_commit": harness_commit(),
         "tasks_sha256": digest(args.tasks), "trials": trials,
         "agent_model": args.agent_model, "agent_revision": args.agent_revision,
+        **({"agent_endpoint": args.agent_endpoint} if args.agent_endpoint else {}),
         "agent_context": args.agent_context, "arbiter_model": "qwen",
         "checkpoint": args.checkpoint, "max_steps": args.max_steps,
         "model_timeout": args.model_timeout, "tool_timeout": args.tool_timeout,
@@ -311,10 +442,20 @@ def main(argv=None):
             atomic_json(plan_path, plan)
         if images:
             atomic_json(images, plan["images"])
-        context, agent_factory, arbiter_factory = (
-            modal_factories(args, ablations) if args.live else (nullcontext(), None, None))
-        with context:
-            return execute_matrix(args, plan, root, images, agent_factory, arbiter_factory)
+        results_path = root / "results.json"
+        before = results_path.read_bytes() if results_path.exists() else None
+        for attempt in range(20):
+            context, agent_factory, arbiter_factory = (
+                modal_factories(args, ablations) if args.live else (nullcontext(), None, None))
+            try:
+                with context:
+                    return execute_matrix(args, plan, root, images, agent_factory, arbiter_factory)
+            except Exception as error:
+                # Modal limits how fast apps can be created; wait and try again if no trial has started.
+                started = (results_path.read_bytes() if results_path.exists() else None) != before
+                if "rate limit" not in str(error).lower() or started or attempt == 19:
+                    raise
+                pause(30 + random.random() * 30)
     finally:
         lock.unlink(missing_ok=True)
 

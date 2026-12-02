@@ -14,7 +14,7 @@ from runner.arbiter_prompt import prompt_hash
 from runner.arbitration import ConstantArbiter
 from runner.cli import main, run
 from runner.environment import MockEnvironment
-from runner.model_adapter import ChatClient, ChatAgent, ChatArbiter, strict_json
+from runner.model_adapter import ChatClient, ChatAgent, ChatArbiter, ModelUnavailable, strict_json
 from scripts.run_artifacts import load_events
 from test_runner_orchestration import task
 
@@ -172,6 +172,31 @@ class ModelTests(unittest.TestCase):
         self.assertTrue(events[-1]['payload']['usage_incomplete'])
         self.assertNotIn('input_tokens',events[-1]['payload'])
 
+    def test_live_agent_factory_records_the_modal_backend(self):
+        class Done:
+            input_tokens=output_tokens=0
+            usage_known=True
+            def generate(self,messages):
+                return {'done':True}
+        with TemporaryDirectory() as tmp:
+            images=Path(tmp)/'images.json'
+            images.write_text('{"fixture_task:task0":"preloaded"}',encoding='utf-8')
+            args=SimpleNamespace(tasks='fixture',task_key=None,limit=1,max_steps=4,live=True,
+                                 protocol='concurrent',agent_endpoint=None,agent_model='agent',
+                                 agent_revision='hosted',agent_context=32768,images=str(images),
+                                 dataset_dir=tmp,condition='none',training='none',arbiter_model=None,
+                                 arbiter_endpoint=None,trial_timeout=20,output_dir=tmp,checkpoint=None,
+                                 seed=42,model_timeout=5,tool_timeout=5)
+            with patch('runner.cli.load_tasks',return_value=[task()]), \
+                 patch('runner.cli.installed_revision',return_value='a'*40), \
+                 patch('runner.cli.cooperbench_identity',return_value=('fixture_task',0,[1,2])), \
+                 patch('runner.cli.prepare_environment',return_value=MockEnvironment()), \
+                 patch('runner.cli.evaluate_patches',return_value={}):
+                run(args,agent_factory=lambda config,deadline:ChatAgent(Done()))
+            _,header=load_events(next(Path(tmp).glob('*/bundle/events.jsonl')).read_bytes())
+        self.assertEqual(header['agent_config']['inference_backend'],'modal')
+        self.assertEqual(header['agent_config']['model_revision'],'hosted')
+
     def test_cli_endpoints_checkpoint_and_recorded_observation(self):
         step={}
         def respond(request):
@@ -215,3 +240,112 @@ class ModelTests(unittest.TestCase):
             self.assertEqual(len(recorded),2)
             self.assertEqual(events[-1]['payload']['input_tokens'],54)
             self.assertEqual(events[-1]['payload']['output_tokens'],24)
+
+
+class AgentRetryTests(unittest.TestCase):
+    class Replies:
+        def __init__(self,*replies):
+            self.replies=list(replies)
+            self.seen=[]
+        def generate(self,messages):
+            self.seen.append(list(messages))
+            reply=self.replies.pop(0)
+            if isinstance(reply,Exception):
+                raise reply
+            return reply
+
+    GOOD={'action':{'tool':'bash','command':'ls'},'files_touched':[]}
+    NESTED={'action':{'tool':'bash','command':'ls','files_touched':[]}}
+
+    def test_unparseable_reply_is_retried_with_feedback(self):
+        client=self.Replies(json.JSONDecodeError('Extra data','{}}',2),self.GOOD)
+        self.assertEqual(ChatAgent(client).propose({'goal':'edit'}),self.GOOD)
+        self.assertEqual([m['role'] for m in client.seen[1]],['system','user','user'])
+        self.assertIn('Extra data',client.seen[1][-1]['content'])
+
+    def test_self_targeting_reply_is_retried_with_the_reason(self):
+        for tool,key in (('message','recipient'),('git_fetch','peer')):
+            with self.subTest(tool=tool):
+                own={'action':{'tool':tool,key:'agent1',**({'content':'hi'} if tool=='message' else {})},'files_touched':[]}
+                other={'action':{**own['action'],key:'agent2'},'files_touched':[]}
+                client=self.Replies(own,other)
+                self.assertEqual(ChatAgent(client).propose({'actor_id':'agent1'}),other)
+                self.assertIn('agent1 is you',client.seen[1][-1]['content'])
+
+    def test_targeting_the_peer_needs_no_retry(self):
+        peer={'action':{'tool':'git_fetch','peer':'agent2'},'files_touched':[]}
+        client=self.Replies(peer)
+        self.assertEqual(ChatAgent(client).propose({'actor_id':'agent1'}),peer)
+        self.assertEqual(len(client.seen),1)
+
+    def test_malformed_reply_is_retried_with_feedback(self):
+        client=self.Replies(self.NESTED,self.GOOD)
+        agent=ChatAgent(client)
+        self.assertEqual(agent.propose({'goal':'edit'}),self.GOOD)
+        self.assertEqual(len(client.seen),2)
+        self.assertEqual([m['role'] for m in client.seen[1]],['system','user','assistant','user'])
+        self.assertEqual(agent.history,[{'proposal':self.GOOD}])
+
+    def test_sixth_malformed_reply_fails_the_trial(self):
+        client=self.Replies(*[self.NESTED]*ChatAgent.ATTEMPTS)
+        with self.assertRaisesRegex(ValueError,'Invalid proposal'):
+            ChatAgent(client).propose({'goal':'edit'})
+        self.assertEqual(len(client.seen),6)
+
+    def test_a_model_that_cannot_answer_is_not_asked_again(self):
+        client=self.Replies(ModelUnavailable('Hosted model request failed'),self.GOOD)
+        with self.assertRaises(ModelUnavailable):
+            ChatAgent(client).propose({'goal':'edit'})
+        self.assertEqual(len(client.seen),1)
+
+    def test_retry_feedback_allows_a_thought_and_done(self):
+        client=self.Replies(self.NESTED,self.GOOD)
+        ChatAgent(client).propose({'goal':'edit'})
+        feedback=client.seen[1][-1]['content']
+        self.assertIn('"thought"',feedback)
+        self.assertIn('{"done":true}',feedback)
+
+    def test_lines_become_one_command_and_the_thought_stays_in_history(self):
+        reply={'thought':'Patch next','action':{'tool':'bash','lines':['cat <<EOF','  indented','EOF']},'files_touched':[]}
+        sent=json.loads(json.dumps(reply))
+        agent=ChatAgent(self.Replies(reply))
+        proposal=agent.propose({'goal':'edit'})
+        self.assertEqual(proposal['action']['command'],'cat <<EOF\n  indented\nEOF')
+        self.assertNotIn('thought',proposal)
+        self.assertEqual(agent.history,[{'proposal':sent}])
+
+    def test_done_with_a_thought_is_a_submission(self):
+        self.assertIsNone(ChatAgent(self.Replies({'thought':'Finished','done':True})).propose({'goal':'edit'}))
+
+    def test_history_is_sent_as_chat_turns(self):
+        client=self.Replies(self.GOOD,{'done':True})
+        agent=ChatAgent(client)
+        agent.propose({'goal':'edit'})
+        agent.receive({'output':'file.py','exit_code':0})
+        agent.propose({'goal':'edit'})
+        self.assertEqual([m['role'] for m in client.seen[1]],['system','user','assistant','user'])
+        self.assertEqual(json.loads(client.seen[1][2]['content']),self.GOOD)
+        self.assertEqual(json.loads(client.seen[1][3]['content']),{'result':{'output':'file.py','exit_code':0}})
+
+    def test_long_history_keeps_the_newest_turns_and_starts_with_a_proposal(self):
+        client=self.Replies({'done':True})
+        agent=ChatAgent(client)
+        agent.HISTORY_CHARS=200
+        for index in range(6):
+            agent.history.append({'proposal':{'action':{'tool':'bash','command':f'step {index}'},'files_touched':[]}})
+            agent.history.append({'feedback':{'output':'x'*40}})
+        agent.propose({'goal':'edit'})
+        turns=client.seen[0][2:]
+        self.assertEqual(turns[0]['role'],'assistant')
+        self.assertLess(len(turns),12)
+        self.assertIn('step 5',''.join(turn['content'] for turn in turns))
+
+    def test_history_never_starts_with_a_tool_result(self):
+        client=self.Replies({'done':True})
+        agent=ChatAgent(client)
+        agent.HISTORY_CHARS=300
+        agent.history=[{'proposal':{'action':{'tool':'bash','command':'x'*400},'files_touched':[]}},
+                       {'feedback':{'output':'first'}},
+                       {'proposal':self.GOOD},{'feedback':{'output':'second'}}]
+        agent.propose({'goal':'edit'})
+        self.assertEqual([m['role'] for m in client.seen[0]],['system','user','assistant','user'])

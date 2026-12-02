@@ -63,6 +63,21 @@ existing callable arbiter inherits runner deadline behavior. No persistent
 public service is created. GPU charging is not estimated or guaranteed capped.
 The arbiter callable currently does not expose complete token counts.
 
+## Hosted coding agents
+
+`--agent-endpoint` runs the coding agents on a Modal Model API service instead of loading a coding
+model on our GPUs, for example `--agent-model deepseek-ai/DeepSeek-V4.1-Flash-1017
+--agent-endpoint https://YOUR-MODEL-API-ENDPOINT`. Requests go through `modal curl`, so the local
+Modal login signs them and the runner stores no token. Rate limits and dropped requests are retried
+with backoff within the trial deadline. With a hosted agent, `none` and `rule_based` start no Modal
+app; the arbiter setups start one for the arbiter only. Model API usage is billed per token and is
+not covered by plan credits.
+
+Agents reply with a `thought` and, for shell commands, a list of `lines` that the runner joins into
+one script; edits use the `apply_patch` tool in the task image (`runner/images/click-offline.Dockerfile`).
+Under heavy local Docker load, raise `--tool-timeout` (we used 120). The December 1 results and the
+exact commands are in `results/live-20261201/README.md`.
+
 ## Artifacts and resumption
 
 Each output directory has plan.json, pinned-images.json for live runs, and
