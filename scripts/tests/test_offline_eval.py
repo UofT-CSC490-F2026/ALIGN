@@ -76,6 +76,15 @@ class LoadRecordsTests(unittest.TestCase):
             path.write_text("\n" + path.read_text(encoding="utf-8") + "\n  \n", encoding="utf-8")
             self.assertEqual(len(offline.load_records(path)), 1)
 
+    def test_unicode_line_separators_inside_a_record_are_kept(self):
+        row = record(1, ["block"], command="echo a\u2028b\u2029c\x85d")
+        row["prompt"][-1]["content"] = json.dumps(json.loads(row["prompt"][-1]["content"]), ensure_ascii=False)
+        with TemporaryDirectory() as folder:
+            path = Path(folder) / "records.jsonl"
+            path.write_text(json.dumps(row, ensure_ascii=False) + "\n", encoding="utf-8")
+            loaded = offline.load_records(path)
+        self.assertEqual(loaded[0]["observation"]["proposed_action"]["action"]["command"], "echo a\u2028b\u2029c\x85d")
+
     def test_valid_records_gain_a_parsed_observation(self):
         loaded = self.load([record(1, ["block", "query"])])
         self.assertEqual(loaded[0]["observation"], observation(1))
@@ -92,6 +101,14 @@ class LoadRecordsTests(unittest.TestCase):
         del no_task["task_key"]
         no_goals = record(1, ["block"])
         no_goals["prompt"][-1]["content"] = json.dumps({"actor_id": "agent1"})
+        no_primary = record(1, ["block"])
+        del no_primary["primary_action"]
+        empty_prompt = record(1, ["block"])
+        empty_prompt["prompt"] = []
+        partial = record(1, ["block"])
+        partial["prompt"][-1]["content"] = json.dumps({key: value for key, value in observation(1).items()
+                                                       if key != "constraints"})
+        bad_proposal = record(1, ["block"], command="   ")
         cases = {
             "empty file": [],
             "duplicate checkpoint": [record(1, ["block"]), record(1, ["continue"])],
@@ -107,6 +124,10 @@ class LoadRecordsTests(unittest.TestCase):
             "missing task key": [no_task],
             "expected entry is not a name": [record(1, [["block"]], "block")],
             "action the runner cannot enforce": [record(1, ["restructure"])],
+            "no primary action": [no_primary],
+            "empty prompt": [empty_prompt],
+            "observation missing keys": [partial],
+            "proposal the runner would reject": [bad_proposal],
         }
         for name, rows in cases.items():
             with self.subTest(name), self.assertRaises(ValueError):
@@ -269,6 +290,22 @@ class CommandLineTests(unittest.TestCase):
         self.assertEqual([row["checkpoint_event_uuid"] for row in report["results"]],
                          ["uuid-1", "uuid-2", "uuid-3", "uuid-4"])
         self.assertEqual(report["results"][1]["action"], "continue")
+
+    def test_missing_source_and_split_are_reported_as_unknown(self):
+        rows = [record(1, ["continue"], split="test"), record(2, ["block"], source=None)]
+        rows[1]["observation_source"] = None
+        rows[1]["split"] = None
+        with TemporaryDirectory() as folder:
+            report = self.run_main("--records", str(write(folder, rows)), "--arbiter", "constant:continue")
+        self.assertEqual(report["splits"], {"test": 1, "unknown": 1})
+        self.assertEqual(sorted(report["summary"]["by_source"]), ["runner_event", "unknown"])
+
+    def test_output_that_is_a_directory_fails_before_scoring(self):
+        with TemporaryDirectory() as folder:
+            path = write(folder, [record(1, ["continue"])])
+            with mock.patch.object(offline, "run_arbiter") as run, self.assertRaises(ValueError):
+                offline.main(["--records", str(path), "--arbiter", "constant:continue", "--output", folder])
+            run.assert_not_called()
 
     def test_output_file_matches_printed_report(self):
         with TemporaryDirectory() as folder:

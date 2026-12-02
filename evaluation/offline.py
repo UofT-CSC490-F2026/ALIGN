@@ -17,13 +17,19 @@ import statistics
 from time import monotonic
 
 from runner.arbitration import ENFORCED, ConstantArbiter, validate_decision
+from runner.orchestrator import validate_proposal
 from scripts.run_artifacts import check
+
+OBSERVATION_KEYS = {"schema_version", "task_key", "shared_goal", "agent_goals", "constraints", "actor_id",
+                    "proposal_sequence", "proposed_action", "recent_events", "repository_state"}
 
 
 def load_records(path):
     """Read reference records, rejecting anything that is not a reviewed human label."""
     records, seen = [], set()
-    for line in (text for text in Path(path).read_text(encoding="utf-8").splitlines() if text.strip()):
+    # Split on newlines only: prepare_test writes with ensure_ascii=False, so a record can hold
+    # U+2028 and similar characters that str.splitlines() would treat as line breaks.
+    for line in (text for text in Path(path).read_text(encoding="utf-8").split("\n") if text.strip()):
         record = json.loads(line)
         check(isinstance(record, dict) and isinstance(record.get("checkpoint_event_uuid"), str),
               "Each record must be an object with a checkpoint_event_uuid")
@@ -36,12 +42,16 @@ def load_records(path):
         check(isinstance(expected, list) and bool(expected)
               and all(isinstance(action, str) for action in expected) and set(expected) <= ENFORCED,
               f"Invalid expected_actions for {uuid}")
-        check(record["primary_action"] in expected, f"primary_action not in expected_actions for {uuid}")
+        check(record.get("primary_action") in expected, f"primary_action not in expected_actions for {uuid}")
         check(record.get("label_source") == "human" and record.get("review_status") == "reviewed",
               f"Reference label for {uuid} is not human-reviewed")
-        observation = json.loads(record["prompt"][-1]["content"])
-        check(isinstance(observation, dict) and isinstance(observation.get("agent_goals"), dict)
-              and "actor_id" in observation, f"Prompt for {uuid} does not hold an observation")
+        prompt = record.get("prompt")
+        check(isinstance(prompt, list) and bool(prompt) and isinstance(prompt[-1], dict)
+              and isinstance(prompt[-1].get("content"), str), f"Prompt for {uuid} does not hold an observation")
+        observation = json.loads(prompt[-1]["content"])
+        check(isinstance(observation, dict) and OBSERVATION_KEYS <= set(observation)
+              and isinstance(observation["agent_goals"], dict), f"Prompt for {uuid} does not hold an observation")
+        validate_proposal(observation["proposed_action"])
         records.append({**record, "observation": observation})
     check(bool(records), "No records")
     return records
@@ -75,7 +85,7 @@ def run_arbiter(arbiter, records):
             action, error = None, type(exc).__name__
         results.append({"checkpoint_event_uuid": record["checkpoint_event_uuid"],
                         "task_key": record["task_key"],
-                        "source": record.get("observation_source", "unknown"),
+                        "source": str(record.get("observation_source") or "unknown"),
                         "expected": record["expected_actions"],
                         "primary": record["primary_action"],
                         "action": action, "error": error,
@@ -149,17 +159,18 @@ def main(argv=None):
     records_sha256 = hashlib.sha256(args.records.read_bytes()).hexdigest()
     if args.output:
         # Fail before any model calls, not after them.
+        check(not args.output.is_dir(), f"--output {args.output} is a directory")
         args.output.parent.mkdir(parents=True, exist_ok=True)
     results = run_arbiter(build_arbiter(args.arbiter), records)
     report = {"arbiter": args.arbiter,
               "records_sha256": records_sha256,
-              "splits": dict(Counter(record.get("split", "unknown") for record in records)),
+              "splits": dict(Counter(str(record.get("split") or "unknown") for record in records)),
               "summary": summarize(results),
               "results": results}
     text = json.dumps(report, indent=2, sort_keys=True)
+    print(text)
     if args.output:
         args.output.write_text(text + "\n", encoding="utf-8")
-    print(text)
 
 
 if __name__ == "__main__":
