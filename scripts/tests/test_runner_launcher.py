@@ -127,7 +127,7 @@ class HostedAgentClientTests(unittest.TestCase):
     def run_with(self, *outputs):
         client = self.client()
         with patch.object(launcher, "post", side_effect=list(outputs)) as post, \
-             patch.object(launcher.time, "sleep") as sleep:
+             patch.object(launcher, "pause") as sleep:
             result = client.generate([{"role": "user", "content": "hi"}])
         return client, result, post, sleep
 
@@ -164,7 +164,7 @@ class HostedAgentClientTests(unittest.TestCase):
     def test_persistent_failure_raises_without_a_last_sleep(self):
         client = self.client()
         with patch.object(launcher, "post", return_value=raw("busy", "503")) as post, \
-             patch.object(launcher.time, "sleep") as sleep:
+             patch.object(launcher, "pause") as sleep:
             with self.assertRaisesRegex(ModelUnavailable, "HTTP 503"):
                 client.generate([])
         self.assertEqual((post.call_count, sleep.call_count), (6, 5))
@@ -178,7 +178,7 @@ class HostedAgentClientTests(unittest.TestCase):
                 # Empty output means modal printed nothing (no HTTP status): retried, then reported as 000.
                 attempts = [output] * 6 if output == "" else [output]
                 with patch.object(launcher, "post", side_effect=attempts) as post, \
-                     patch.object(launcher.time, "sleep"):
+                     patch.object(launcher, "pause"):
                     with self.assertRaisesRegex(ModelUnavailable, message):
                         self.client().generate([])
                 self.assertEqual(post.call_count, len(attempts))
@@ -198,6 +198,9 @@ class HostedAgentClientTests(unittest.TestCase):
 
 
 class PostTests(unittest.TestCase):
+    def test_pause_waits(self):
+        self.assertIsNone(launcher.pause(0))
+
     def test_returns_the_output(self):
         echo = [sys.executable, "-c", "import sys; print(sys.stdin.read().upper(), end='')"]
         self.assertEqual(launcher.post(echo, "hello", 30), "HELLO")
@@ -408,7 +411,7 @@ class MainTests(unittest.TestCase):
              patch.object(launcher, "pin_images", return_value={"repo:task1": "sha256:" + "b" * 64}), \
              patch.object(launcher, "modal_factories", side_effect=[(c, None, None) for c in contexts]), \
              patch.object(launcher, "execute_matrix", side_effect=execute), \
-             patch.object(launcher.time, "sleep") as sleep:
+             patch.object(launcher, "pause") as sleep:
             code = main(self.live("--agent-endpoint", "https://example.modal.direct",
                                   "--ablations", "none", "--max-trials", "1", *extra))
         return code, recorded, sleep
@@ -449,7 +452,7 @@ class MainTests(unittest.TestCase):
              patch.object(launcher, "pin_images", return_value={}), \
              patch.object(launcher, "modal_factories", return_value=(nullcontext(), None, None)), \
              patch.object(launcher, "execute_matrix", side_effect=execute), \
-             patch.object(launcher.time, "sleep") as sleep:
+             patch.object(launcher, "pause") as sleep:
             with self.assertRaisesRegex(RuntimeError, "rate limit"):
                 main(self.live("--agent-endpoint", "https://example.modal.direct", "--ablations", "none",
                                "--max-trials", "1"))

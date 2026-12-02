@@ -38,6 +38,11 @@ RETRY_STATUS = {"000", "429", "500", "502", "503", "504"}
 FENCE = re.compile(r"```[A-Za-z0-9_-]*\s*")
 
 
+def pause(seconds):
+    """Wait between retries. Tests replace this, not time.sleep, which other threads also use."""
+    time.sleep(seconds)
+
+
 def harness_commit():
     """The commit this code runs from, with -dirty when files differ from it; None outside a Git checkout."""
     root = Path(__file__).resolve().parent.parent
@@ -156,7 +161,7 @@ class HostedAgentClient:
             if not retryable(status, data) or attempt == 5:
                 break
             # Rate limits and server errors: back off and try again within the trial deadline.
-            time.sleep(self.deadline.remaining(min(60, 3 * 2 ** attempt)))
+            pause(self.deadline.remaining(min(60, 3 * 2 ** attempt)))
         if status != "200" or not isinstance(data, dict) or not data.get("choices"):
             self.usage_known = False
             raise ModelUnavailable(f"Hosted model request failed (HTTP {status}): {reply[:200]}")
@@ -450,7 +455,7 @@ def main(argv=None):
                 started = (results_path.read_bytes() if results_path.exists() else None) != before
                 if "rate limit" not in str(error).lower() or started or attempt == 19:
                     raise
-                time.sleep(30 + random.random() * 30)
+                pause(30 + random.random() * 30)
     finally:
         lock.unlink(missing_ok=True)
 
