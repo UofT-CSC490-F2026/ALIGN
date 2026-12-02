@@ -88,6 +88,10 @@ class LoadRecordsTests(unittest.TestCase):
         provisional["review_status"] = "provisional"
         teacher = record(1, ["block"])
         teacher["label_source"] = "teacher"
+        no_task = record(1, ["block"])
+        del no_task["task_key"]
+        no_goals = record(1, ["block"])
+        no_goals["prompt"][-1]["content"] = json.dumps({"actor_id": "agent1"})
         cases = {
             "empty file": [],
             "duplicate checkpoint": [record(1, ["block"]), record(1, ["continue"])],
@@ -98,6 +102,11 @@ class LoadRecordsTests(unittest.TestCase):
             "not reviewed": [provisional],
             "not human": [teacher],
             "prompt is not an observation": [bad_prompt],
+            "observation without goals": [no_goals],
+            "record is not an object": [[1, 2]],
+            "missing task key": [no_task],
+            "expected entry is not a name": [record(1, [["block"]], "block")],
+            "action the runner cannot enforce": [record(1, ["restructure"])],
         }
         for name, rows in cases.items():
             with self.subTest(name), self.assertRaises(ValueError):
@@ -137,6 +146,16 @@ class RunArbiterTests(unittest.TestCase):
         self.assertEqual([row["action"] for row in results], ["block", None, None, None])
         self.assertEqual([row["error"] for row in results], [None, "RuntimeError", "ValueError", "ValueError"])
         self.assertEqual([row["accepted"] for row in results], [True, False, False, False])
+
+    def test_unenforceable_or_tampered_decisions_are_invalid(self):
+        class AddsAnAgent:
+            def decide(self, obs):
+                obs["agent_goals"]["agent9"] = "new"
+                return {"action": "block", "reason": "x", "affected_agents": ["agent9"], "evidence": {}}
+        with TemporaryDirectory() as folder:
+            records = offline.load_records(write(folder, [record(1, ["block"])]))
+        rows = offline.run_arbiter(AddsAnAgent(), records) + self.results({1: "restructure"}, [record(1, ["block"])])
+        self.assertEqual([(row["action"], row["error"]) for row in rows], [(None, "ValueError"), (None, "ValueError")])
 
     def test_row_carries_identity_and_defaults_source(self):
         results = self.results({7: "continue"}, [record(7, ["continue"], source=None)])
@@ -220,8 +239,9 @@ class BuildArbiterTests(unittest.TestCase):
                          .decide(observation(1))["action"], "continue")
 
     def test_unknown_spec_is_rejected(self):
-        with self.assertRaises(ValueError):
-            offline.build_arbiter("nonsense")
+        for spec in ("nonsense", "constant:blok", "constant:restructure"):
+            with self.subTest(spec=spec), self.assertRaises(ValueError):
+                offline.build_arbiter(spec)
 
 
 class CommandLineTests(unittest.TestCase):
@@ -253,7 +273,7 @@ class CommandLineTests(unittest.TestCase):
     def test_output_file_matches_printed_report(self):
         with TemporaryDirectory() as folder:
             path = write(folder, [record(1, ["continue"])])
-            target = Path(folder) / "report.json"
+            target = Path(folder) / "reports" / "qwen" / "report.json"
             printed = self.run_main("--records", str(path), "--arbiter", "rule_based",
                                     "--output", str(target))
             self.assertEqual(json.loads(target.read_text(encoding="utf-8")), printed)

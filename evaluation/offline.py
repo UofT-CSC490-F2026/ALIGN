@@ -16,7 +16,7 @@ from pathlib import Path
 import statistics
 from time import monotonic
 
-from runner.arbitration import ACTIONS, ConstantArbiter, validate_decision
+from runner.arbitration import ENFORCED, ConstantArbiter, validate_decision
 from scripts.run_artifacts import check
 
 
@@ -25,17 +25,23 @@ def load_records(path):
     records, seen = [], set()
     for line in (text for text in Path(path).read_text(encoding="utf-8").splitlines() if text.strip()):
         record = json.loads(line)
+        check(isinstance(record, dict) and isinstance(record.get("checkpoint_event_uuid"), str),
+              "Each record must be an object with a checkpoint_event_uuid")
         uuid = record["checkpoint_event_uuid"]
         check(uuid not in seen, f"Duplicate checkpoint {uuid}")
         seen.add(uuid)
-        expected = record["expected_actions"]
-        check(isinstance(expected, list) and bool(expected) and set(expected) <= ACTIONS,
+        check(isinstance(record.get("task_key"), str), f"Missing task_key for {uuid}")
+        expected = record.get("expected_actions")
+        # The runner can only enforce these actions; restructure is rejected at run time.
+        check(isinstance(expected, list) and bool(expected)
+              and all(isinstance(action, str) for action in expected) and set(expected) <= ENFORCED,
               f"Invalid expected_actions for {uuid}")
         check(record["primary_action"] in expected, f"primary_action not in expected_actions for {uuid}")
         check(record.get("label_source") == "human" and record.get("review_status") == "reviewed",
               f"Reference label for {uuid} is not human-reviewed")
         observation = json.loads(record["prompt"][-1]["content"])
-        check(isinstance(observation, dict), f"Prompt for {uuid} does not hold an observation")
+        check(isinstance(observation, dict) and isinstance(observation.get("agent_goals"), dict)
+              and "actor_id" in observation, f"Prompt for {uuid} does not hold an observation")
         records.append({**record, "observation": observation})
     check(bool(records), "No records")
     return records
@@ -61,8 +67,10 @@ def run_arbiter(arbiter, records):
         observation = deepcopy(record["observation"])
         started = monotonic()
         try:
-            action = validate_decision(arbiter.decide(observation), observation["agent_goals"])["action"]
-            error = None
+            # Validate against the stored goals, not the copy the arbiter could have changed.
+            decision = validate_decision(arbiter.decide(observation), record["observation"]["agent_goals"])
+            check(decision["action"] in ENFORCED, f"The runner cannot enforce {decision['action']}")
+            action, error = decision["action"], None
         except Exception as exc:
             action, error = None, type(exc).__name__
         results.append({"checkpoint_event_uuid": record["checkpoint_event_uuid"],
@@ -83,7 +91,7 @@ def ratio(numerator, denominator):
 def summarize_rows(rows):
     valid = [row for row in rows if row["action"] is not None]
     per_action = {}
-    for name in sorted(ACTIONS):
+    for name in sorted(ENFORCED):
         wanted = [row for row in rows if name in row["expected"]]
         chosen = [row for row in valid if row["action"] == name]
         if wanted or chosen:
@@ -123,7 +131,9 @@ def build_arbiter(spec):
         from runner.model_adapter import SafetyRuleArbiter
         return SafetyRuleArbiter()
     if spec.startswith("constant:"):
-        return ConstantArbiter(spec.split(":", 1)[1])
+        action = spec.split(":", 1)[1]
+        check(action in ENFORCED, f"Unknown action in {spec}")
+        return ConstantArbiter(action)
     module, _, factory = spec.partition(":")
     check(bool(module) and bool(factory), f"Unknown arbiter spec {spec}")
     return getattr(importlib.import_module(module), factory)()
@@ -136,9 +146,13 @@ def main(argv=None):
     parser.add_argument("--output", type=Path)
     args = parser.parse_args(argv)
     records = load_records(args.records)
+    records_sha256 = hashlib.sha256(args.records.read_bytes()).hexdigest()
+    if args.output:
+        # Fail before any model calls, not after them.
+        args.output.parent.mkdir(parents=True, exist_ok=True)
     results = run_arbiter(build_arbiter(args.arbiter), records)
     report = {"arbiter": args.arbiter,
-              "records_sha256": hashlib.sha256(args.records.read_bytes()).hexdigest(),
+              "records_sha256": records_sha256,
               "splits": dict(Counter(record.get("split", "unknown") for record in records)),
               "summary": summarize(results),
               "results": results}
