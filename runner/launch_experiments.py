@@ -1,0 +1,323 @@
+"""Run a reproducible, local-Docker / Modal-inference ablation matrix.
+
+Default is a free plan-only invocation. --mock is also free; --live explicitly
+enables GPU calls. No training, endpoint deployment or database writes.
+"""
+import argparse
+from contextlib import nullcontext
+import hashlib
+import json
+from pathlib import Path
+import re
+import subprocess
+
+from runner.cli import run
+from runner.cooperbench_adapter import installed_revision
+from runner.model_adapter import ChatAgent, strict_json
+from runner.task_loader import cooperbench_identity, load_tasks
+from scripts.run_artifacts import load_events, verify_bundle
+
+CONDITIONS = {
+    "none": ("none", "none"),
+    "pretrained": ("llm", "none"),
+    "sft": ("llm", "sft"),
+    "monitor": ("monitor", "none"),
+    "rule_based": ("rule_based", "none"),
+}
+DEFAULT_MODEL = "Qwen/Qwen3.8-27B"
+DEFAULT_REVISION = "37561816e66b5b9153b1b64c10968c18c1e6f4a0"
+DEFAULT_ADAPTER = "/checkpoints/runner-contract-reviewed-60steps-20261125/adapter"
+
+
+class ModalAgentClient:
+    """ChatAgent-compatible client with independent token accounting."""
+
+    def __init__(self, remote_model, deadline, timeout, max_tokens=1024):
+        self.remote_model = remote_model
+        self.deadline = deadline
+        self.timeout = timeout
+        self.max_tokens = max_tokens
+        self.input_tokens = self.output_tokens = 0
+        self.usage_known = True
+
+    def generate(self, messages):
+        call = None
+        try:
+            self.deadline.remaining()
+            call = self.remote_model.generate.spawn(messages, self.max_tokens)
+            result = call.get(timeout=self.deadline.remaining(self.timeout))
+            self.deadline.remaining()
+        except Exception:
+            self.usage_known = False
+            if call is not None:
+                try:
+                    call.cancel()
+                except Exception:
+                    pass
+            raise
+        prompt, completion = result.get("prompt_tokens"), result.get("completion_tokens")
+        if type(prompt) is int and type(completion) is int and min(prompt, completion) >= 0:
+            self.input_tokens += prompt
+            self.output_tokens += completion
+        else:
+            self.usage_known = False
+        if result.get("finish_reason") != "stop":
+            raise ValueError("Incomplete coding model response")
+        decision = strict_json(result["text"])
+        if not isinstance(decision, dict):
+            raise ValueError("Expected JSON object")
+        return decision
+
+
+def digest(path):
+    return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+
+
+def atomic_json(path, value):
+    temporary = path.with_suffix(".tmp")
+    temporary.write_bytes((json.dumps(value, indent=2, sort_keys=True) + "\n").encode("utf-8"))
+    temporary.replace(path)
+
+
+def unique_csv(value, convert=str):
+    items = [convert(item.strip()) for item in value.split(",") if item.strip()]
+    if not items or len(set(items)) != len(items):
+        raise ValueError("Expected nonempty, unique comma-separated values")
+    return items
+
+
+def trial_matrix(task_keys, seeds, ablations):
+    return [
+        {"id": f"trial-{index:06d}", "task_key": key, "seed": seed,
+         "ablation": ablation}
+        for index, (key, seed, ablation) in enumerate(
+            ((key, seed, ablation) for key in task_keys for seed in seeds
+             for ablation in ablations), 1)
+    ]
+
+
+def runner_args(args, trial, attempt, images):
+    condition, training = CONDITIONS[trial["ablation"]]
+    return argparse.Namespace(
+        tasks=args.tasks, task_key=[trial["task_key"]], limit=1,
+        output_dir=str(attempt), condition=condition, training=training,
+        live=args.live, protocol="concurrent", seed=trial["seed"],
+        max_steps=args.max_steps, tool_timeout=args.tool_timeout,
+        model_timeout=args.model_timeout, trial_timeout=args.trial_timeout,
+        agent_endpoint=None, agent_model=args.agent_model,
+        agent_revision=args.agent_revision, agent_context=args.agent_context,
+        arbiter_model="qwen", arbiter_endpoint=None,
+        checkpoint=args.checkpoint if training == "sft" else None,
+        images=str(images) if images else None, dataset_dir=args.dataset_dir,
+        mock_action="continue",
+    )
+
+
+def pin_images(tasks, path):
+    source = json.loads(Path(path).read_text(encoding="utf-8"))
+    pinned = {}
+    for task in tasks:
+        repo, number, _ = cooperbench_identity(task)
+        key = f"{repo}:task{number}"
+        if key not in pinned:
+            image = source.get(key)
+            if not isinstance(image, str) or not image or image.startswith("-"):
+                raise ValueError(f"Missing trusted image for {key}")
+            result = subprocess.run(
+                ["docker", "image", "inspect", "--format", "{{.Id}}", image],
+                check=True, capture_output=True, text=True, timeout=30)
+            image_id = result.stdout.strip()
+            if not re.fullmatch(r"sha256:[0-9a-f]{64}", image_id):
+                raise ValueError(f"Invalid image ID for {key}")
+            pinned[key] = image_id
+    return pinned
+
+
+def inspect_attempt(attempt, trial, live):
+    bundles = list(attempt.glob("*/bundle"))
+    if len(bundles) != 1:
+        raise ValueError("Expected exactly one staged run bundle")
+    bundle = bundles[0]
+    manifest = verify_bundle(bundle)
+    events, _ = load_events((bundle / "events.jsonl").read_bytes())
+    start = events[0]["payload"]
+    condition, training = CONDITIONS[trial["ablation"]]
+    if (not manifest["complete"] or events[-1]["event_type"] != "run_end"
+            or start["task_key"] != trial["task_key"] or start["seed"] != trial["seed"]
+            or start["arbiter_condition"] != condition):
+        raise ValueError("Bundle does not match the planned trial")
+    if live and condition in {"llm", "monitor"}:
+        if start["arbiter_config"].get("training") != training:
+            raise ValueError("Bundle arbiter training variant mismatch")
+    return {"status": events[-1]["payload"]["status"],
+            "run_key": manifest["run_key"], "bundle": str(bundle.resolve())}
+
+
+def execute_matrix(args, plan, root, images, agent_factory=None, arbiter_factory=None):
+    results = []
+    for trial in plan["trials"]:
+        folder = root / trial["id"]
+        folder.mkdir(exist_ok=True)
+        attempts = sorted(folder.glob("attempt-*"))
+        result = None
+        if attempts:
+            try:
+                result = inspect_attempt(attempts[-1], trial, args.live)
+            except (OSError, ValueError, KeyError):
+                result = {"status": "incomplete", "bundle": None}
+            if result["status"] == "completed" or not args.retry_failed:
+                results.append({**trial, **result, "attempt": attempts[-1].name})
+                atomic_json(root / "results.json", results)
+                continue
+        attempt = folder / f"attempt-{len(attempts) + 1:06d}"
+        attempt.mkdir()
+        try:
+            code = run(runner_args(args, trial, attempt, images),
+                       agent_factory=agent_factory, arbiter_factory=arbiter_factory)
+            result = inspect_attempt(attempt, trial, args.live)
+            if (code == 0) != (result["status"] == "completed"):
+                raise ValueError("Runner exit code disagrees with terminal status")
+        except Exception as error:
+            # Do not persist arbitrary exception messages that may contain secrets.
+            result = {"status": "launcher_error", "error_type": type(error).__name__,
+                      "bundle": None}
+        results.append({**trial, **result, "attempt": attempt.name})
+        atomic_json(root / "results.json", results)
+    return int(any(row["status"] != "completed" for row in results))
+
+
+def modal_factories(args, ablations):
+    # Lazy imports keep planning and mocks independent of Modal and GPU packages.
+    from arbiter_training.inference import ModalArbiter
+    from arbiter_training.modal_app import ArbiterModel, app
+    from runner.modal_models import CodingModel
+
+    coding = CodingModel(model_id=args.agent_model, revision=args.agent_revision,
+                         context_length=args.agent_context)
+    arbiters = {}
+    for ablation in ablations:
+        condition, training = CONDITIONS[ablation]
+        if condition in {"llm", "monitor"} and training not in arbiters:
+            adapter = args.checkpoint if training == "sft" else ""
+            remote = ArbiterModel.with_options(max_containers=1)(
+                model_name="qwen", adapter_path=adapter)
+            arbiters[training] = ModalArbiter(
+                model="qwen", adapter_path=adapter, remote_model=remote)
+
+    def agent_factory(config, deadline):
+        return ChatAgent(ModalAgentClient(coding, deadline, config.model_timeout))
+
+    def arbiter_factory(config):
+        return arbiters[config.training]
+
+    return app.run(), agent_factory, arbiter_factory
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--tasks", required=True)
+    parser.add_argument("--output-dir", required=True)
+    parser.add_argument("--task-key", action="append")
+    parser.add_argument("--limit", type=int, help="Limit selected tasks, before expansion")
+    parser.add_argument("--seeds", default="42")
+    parser.add_argument("--ablations", default="none,pretrained,sft",
+                        help="Comma-separated none,pretrained,sft,monitor,rule_based")
+    parser.add_argument("--max-trials", type=int, default=3)
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--mock", action="store_true")
+    mode.add_argument("--live", action="store_true")
+    parser.add_argument("--resume", action="store_true")
+    parser.add_argument("--retry-failed", action="store_true",
+                        help="With --resume, explicitly retry failed/incomplete trials")
+    parser.add_argument("--images")
+    parser.add_argument("--dataset-dir")
+    parser.add_argument("--agent-model", default=DEFAULT_MODEL)
+    parser.add_argument("--agent-revision", default=DEFAULT_REVISION)
+    parser.add_argument("--agent-context", type=int, default=32768)
+    parser.add_argument("--checkpoint", default=DEFAULT_ADAPTER)
+    parser.add_argument("--max-steps", type=int, default=20)
+    parser.add_argument("--model-timeout", type=int, default=10800,
+                        help="Remote call wait including cold start (default: 3 hours; bounded by trial deadline)")
+    parser.add_argument("--tool-timeout", type=int, default=30)
+    parser.add_argument("--trial-timeout", type=int, default=10800,
+                        help="Total deadline per trial, including cold starts (default: 3 hours)")
+    args = parser.parse_args(argv)
+    try:
+        seeds = unique_csv(args.seeds, int)
+        ablations = unique_csv(args.ablations)
+        if set(ablations) - CONDITIONS.keys() or min(seeds) < 0:
+            raise ValueError("Unknown ablation or negative seed")
+        if min(args.max_steps, args.max_trials, args.model_timeout,
+               args.tool_timeout, args.trial_timeout) < 1 or args.agent_context <= 1024:
+            raise ValueError("Limits must be positive and agent context must exceed 1024")
+        if args.limit is not None and args.limit < 1:
+            raise ValueError("Task limit must be positive")
+        if args.retry_failed and not args.resume:
+            raise ValueError("--retry-failed requires --resume")
+        tasks = load_tasks(args.tasks)
+        if args.task_key:
+            selected = set(args.task_key)
+            tasks = [task for task in tasks if task["task_key"] in selected]
+            if {task["task_key"] for task in tasks} != selected:
+                raise ValueError("Unknown task key")
+        tasks = tasks[:args.limit]
+        trials = trial_matrix([task["task_key"] for task in tasks], seeds, ablations)
+        if args.live:
+            if not args.images or not args.dataset_dir or not Path(args.dataset_dir).is_dir():
+                raise ValueError("Live runs need --images and a local --dataset-dir")
+            if not re.fullmatch(r"[0-9a-f]{40}", args.agent_revision):
+                raise ValueError("Use a pinned 40-character HF model revision")
+            if args.agent_model != DEFAULT_MODEL and args.agent_revision == DEFAULT_REVISION:
+                raise ValueError("Supply the coding model's own revision")
+            if "sft" in ablations and not args.checkpoint.startswith("/checkpoints/"):
+                raise ValueError("SFT checkpoint must be a path on the Modal checkpoint volume")
+        if (args.live or args.mock) and len(trials) > args.max_trials:
+            raise ValueError(f"Plan has {len(trials)} trials; explicitly raise --max-trials")
+    except (OSError, ValueError) as error:
+        parser.error(str(error))
+
+    plan = {
+        "schema_version": 1, "mode": "live" if args.live else "mock",
+        "tasks_sha256": digest(args.tasks), "trials": trials,
+        "agent_model": args.agent_model, "agent_revision": args.agent_revision,
+        "agent_context": args.agent_context, "arbiter_model": "qwen",
+        "checkpoint": args.checkpoint, "max_steps": args.max_steps,
+        "model_timeout": args.model_timeout, "tool_timeout": args.tool_timeout,
+        "trial_timeout": args.trial_timeout,
+        "dataset_dir": str(Path(args.dataset_dir).resolve()) if args.dataset_dir else None,
+    }
+    if not (args.live or args.mock):
+        print(json.dumps({"dry_run": True, **plan}, indent=2))
+        return 0
+
+    root = Path(args.output_dir).resolve()
+    root.mkdir(parents=True, exist_ok=True)
+    lock = root / "launcher.lock"
+    with lock.open("x"):
+        pass
+    try:
+        images = None
+        if args.live:
+            plan["cooperbench_revision"] = installed_revision()
+            plan["images"] = pin_images(tasks, args.images)
+            images = root / "pinned-images.json"
+        plan_path = root / "plan.json"
+        if plan_path.exists():
+            if not args.resume or json.loads(plan_path.read_text(encoding="utf-8")) != plan:
+                raise ValueError("Existing plan: use --resume with identical configuration or a new output directory")
+        else:
+            if args.resume:
+                raise ValueError("Cannot resume without an existing plan")
+            atomic_json(plan_path, plan)
+        if images:
+            atomic_json(images, plan["images"])
+        context, agent_factory, arbiter_factory = (
+            modal_factories(args, ablations) if args.live else (nullcontext(), None, None))
+        with context:
+            return execute_matrix(args, plan, root, images, agent_factory, arbiter_factory)
+    finally:
+        lock.unlink(missing_ok=True)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

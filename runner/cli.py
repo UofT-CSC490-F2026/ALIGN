@@ -13,7 +13,7 @@ from .deadline import TrialDeadline
 from .arbiter_prompt import prompt_hash
 from .task_loader import load_tasks,cooperbench_identity
 
-def run(args, *, arbiter_factory=None):
+def run(args, *, arbiter_factory=None, agent_factory=None):
     tasks=load_tasks(args.tasks)
     if args.task_key:
         tasks=[task for task in tasks if task["task_key"] in args.task_key]
@@ -21,8 +21,8 @@ def run(args, *, arbiter_factory=None):
             raise ValueError("Unknown task key requested")
     if args.limit<1 or args.max_steps<1:
         raise ValueError("Positive limits required")
-    if args.live and not all((args.agent_endpoint,args.agent_model,args.images,args.dataset_dir)):
-        raise ValueError("Live mode requires agent endpoint/model, trusted image map and dataset dir")
+    if args.live and not all((args.agent_endpoint or agent_factory, args.agent_model, args.images, args.dataset_dir)):
+        raise ValueError("Live mode requires agent endpoint or factory, model, trusted image map and dataset dir")
     if args.live and args.protocol=="alternating":
         raise ValueError("Live experiments require the concurrent protocol")
     concurrent=args.live or args.protocol=="concurrent"
@@ -40,6 +40,10 @@ def run(args, *, arbiter_factory=None):
         agent_config={"backend":"docker" if args.live else "mock","model":args.agent_model if args.live else "scripted",
                       "max_steps":args.max_steps,"protocol":"align-concurrent-shared-git-v1" if concurrent else "align-turn-based-v1","upstream_revision":upstream_revision,
                       "model_timeout_s":args.model_timeout,"tool_timeout_s":args.tool_timeout,"trial_timeout_s":args.trial_timeout}
+        if args.live and agent_factory is not None:
+            agent_config.update(inference_backend="modal",
+                                model_revision=getattr(args, "agent_revision", None),
+                                model_context=getattr(args, "agent_context", None))
         arbiter_config={}
         if args.condition in {"llm","monitor"}:
             if args.live:
@@ -59,8 +63,13 @@ def run(args, *, arbiter_factory=None):
             if args.live:
                 repo,number,_=cooperbench_identity(task)
                 image=images[f"{repo}:task{number}"]
-                agents={a:ChatAgent(ChatClient(args.agent_endpoint,args.agent_model,key_env="ALIGN_AGENT_API_KEY",
-                                                timeout=args.model_timeout,deadline=deadline)) for a in ("agent1","agent2")}
+                agents = {
+                    actor: (agent_factory(args, deadline) if agent_factory is not None else
+                            ChatAgent(ChatClient(args.agent_endpoint, args.agent_model,
+                                                 key_env="ALIGN_AGENT_API_KEY",
+                                                 timeout=args.model_timeout, deadline=deadline)))
+                    for actor in ("agent1", "agent2")
+                }
                 evaluator=lambda t,p:evaluate_patches(t,p,args.dataset_dir,deadline=deadline,
                                                           expected_image=getattr(env,"image_id",None))
             else:
