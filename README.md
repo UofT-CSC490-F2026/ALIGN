@@ -1,7 +1,9 @@
 # ALIGN
 
 The ALIGN runner coordinates coding agents in isolated workspaces with a shared
-Git broker and pre-execution arbitration. See the [runner quickstart](runner/QUICKSTART.md).
+Git broker and pre-execution arbitration. See the [runner quickstart](runner/QUICKSTART.md),
+the [experiment launcher](runner/EXPERIMENTS.md) and the
+[December 1 live results](results/live-20261201/README.md).
 
 ## Test coverage
 
