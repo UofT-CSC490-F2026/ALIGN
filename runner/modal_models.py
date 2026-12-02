@@ -42,6 +42,9 @@ class CodingModel:
         if self.model_id.lower().startswith("qwen/"):
             options["enable_thinking"] = False
         prompt = tokenizer.apply_chat_template(messages, **options)
+        if "gpt-oss" in self.model_id.lower():
+            # Harmony template: go straight to the final channel so the reply is only the JSON (as arbiter_training does).
+            prompt += "<|channel|>final<|message|>"
         length = len(tokenizer.encode(prompt, add_special_tokens=False))
         if length + max_tokens > self.context_length:
             raise ValueError("Coding model context exceeds configured limit")

@@ -9,17 +9,18 @@ NO_PATHS = {"type": "array", "maxItems": 0}
 
 
 def _reply(action, paths):
-    return {"type": "object", "additionalProperties": False, "required": ["action", "files_touched"],
-            "properties": {"action": {"type": "object", "additionalProperties": False, **action},
+    return {"type": "object", "additionalProperties": False, "required": ["thought", "action", "files_touched"],
+            "properties": {"thought": {"type": "string", "maxLength": 1500}, "action": {"type": "object", "additionalProperties": False, **action},
                            "files_touched": paths}}
 
 
 PROPOSAL_SCHEMA = {"anyOf": [
     {"type": "object", "additionalProperties": False, "required": ["done"],
      "properties": {"done": {"enum": [True]}}},
-    _reply({"required": ["tool", "command"],
+    _reply({"required": ["tool", "lines"],
             "properties": {"tool": {"enum": ["bash"]},
-                           "command": {"type": "string", "minLength": 1, "maxLength": 16000}}}, PATHS),
+                           "lines": {"type": "array", "minItems": 1, "maxItems": 300,
+                                     "items": {"type": "string", "maxLength": 2000}}}}, PATHS),
     _reply({"required": ["tool", "recipient", "content"],
             "properties": {"tool": {"enum": ["message"]}, "recipient": AGENT,
                            "content": {"type": "string", "minLength": 1, "maxLength": 4000}}}, NO_PATHS),

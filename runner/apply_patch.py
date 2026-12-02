@@ -1,0 +1,140 @@
+#!/usr/bin/env python3
+"""Apply a patch in the '*** Begin Patch' format; the edit tool installed in the agents' task images.
+
+Agents that inserted code with sed broke Python indentation, so the images ship this tool.
+It reads the patch from a file argument or from stdin.
+"""
+import os
+import sys
+
+FORMAT = "*** Begin Patch\n*** Update File: path\n@@\n context\n-old line\n+new line\n*** End Patch"
+HEADERS = ("*** Update File", "*** Add File", "*** Delete File")
+
+
+class PatchError(ValueError):
+    pass
+
+
+def find(lines, block, start):
+    """Where block occurs, searching from start first: exact lines, then ignoring trailing, then all spacing."""
+    if not block:
+        return start
+    for normalize in (lambda line: line, str.rstrip, str.strip):
+        target = [normalize(line) for line in block]
+        for begin in [*range(start, len(lines) - len(block) + 1), *range(0, start)]:
+            if [normalize(line) for line in lines[begin:begin + len(block)]] == target:
+                return begin
+    return -1
+
+
+def hunks(body):
+    groups, current = [], []
+    for line in body:
+        if line.startswith("@@"):
+            if current:
+                groups.append(current)
+            current = []
+        else:
+            current.append(line)
+    if current:
+        groups.append(current)
+    return groups
+
+
+def update(path, body):
+    if not os.path.exists(path):
+        raise PatchError(f"file not found: {path}")
+    with open(path, encoding="utf-8") as stream:
+        lines = stream.read().split("\n")
+    groups = hunks(body)
+    position = 0
+    for number, hunk in enumerate(groups, 1):
+        old, new = [], []
+        for line in hunk:
+            if line == "":
+                # A bare empty line inside a hunk is an empty context line.
+                old.append("")
+                new.append("")
+            elif line[0] == " ":
+                old.append(line[1:])
+                new.append(line[1:])
+            elif line[0] == "-":
+                old.append(line[1:])
+            elif line[0] == "+":
+                new.append(line[1:])
+            else:
+                raise PatchError(f"{path}: hunk {number}: every line must start with ' ', '-' or '+': {line[:60]!r}")
+        while old and new and old[-1] == "" and new[-1] == "":
+            old.pop()
+            new.pop()
+        at = find(lines, old, position)
+        if at < 0:
+            raise PatchError(f"{path}: hunk {number}: could not find these lines in the file:\n" + "\n".join(old[:8]))
+        lines[at:at + len(old)] = new
+        position = at + len(new)
+    with open(path, "w", encoding="utf-8") as stream:
+        stream.write("\n".join(lines))
+    return f"updated {path} ({len(groups)} hunk(s))"
+
+
+def sections(text):
+    rows = text.split("\n")
+    stripped = [row.strip() for row in rows]
+    if "*** Begin Patch" not in stripped:
+        raise PatchError("missing '*** Begin Patch' line. Format:\n" + FORMAT)
+    found, header, body = [], None, []
+    for row in rows[stripped.index("*** Begin Patch") + 1:]:
+        if row.strip() == "*** End Patch":
+            break
+        if row.startswith("*** ") and ":" in row and row.split(":")[0] in HEADERS:
+            if header:
+                found.append((header, body))
+            header, body = row, []
+        elif header is None:
+            if row.strip():
+                raise PatchError("expected '*** Update File: path', '*** Add File: path' or '*** Delete File: path'")
+        else:
+            body.append(row)
+    if header:
+        found.append((header, body))
+    if not found:
+        raise PatchError("no file sections found")
+    return found
+
+
+def apply(text):
+    messages = []
+    for header, body in sections(text):
+        kind, path = header.split(":", 1)
+        path = path.strip()
+        if kind == "*** Add File":
+            os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+            with open(path, "w", encoding="utf-8") as stream:
+                stream.write("\n".join(line[1:] if line.startswith("+") else line for line in body).rstrip("\n") + "\n")
+            messages.append(f"added {path}")
+        elif kind == "*** Delete File":
+            os.remove(path)
+            messages.append(f"deleted {path}")
+        else:
+            messages.append(update(path, body))
+    return messages
+
+
+def main(argv=None, stdin=None):
+    argv = sys.argv[1:] if argv is None else argv
+    try:
+        if argv:
+            with open(argv[0], encoding="utf-8") as stream:
+                text = stream.read()
+        else:
+            text = (stdin or sys.stdin).read()
+        for message in apply(text):
+            print(message)
+    except (PatchError, OSError) as error:
+        print("apply_patch error: " + str(error), file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
