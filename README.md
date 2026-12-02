@@ -276,7 +276,7 @@ See the [data pipeline documentation](scripts/README.md),
 | Scope | Covered | Total | Coverage |
 | --- | ---: | ---: | ---: |
 | Executable lines | 4593 | 4593 | 100.00% |
-| Branches | 1611 | 1618 | 99.57% |
+| Branches | 1616 | 1618 | 99.88% |
 
 <!-- project-coverage:end -->
 
