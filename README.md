@@ -1,13 +1,40 @@
-# ALIGN
+# ALIGN — Agent-Level Intervention for Goal Negotiation
 
-The ALIGN runner coordinates coding agents in isolated workspaces with a shared
-Git broker and pre-execution arbitration. See the [runner quickstart](runner/QUICKSTART.md),
-the [experiment launcher](runner/EXPERIMENTS.md) and the
-[December 1 live results](results/live-20261201/README.md).
+Two coding agents can each implement a requested feature and still break each
+other's work when their branches merge. ALIGN investigates whether an arbiter
+can recognize these conflicts early enough to help both agents succeed. The
+agents work in isolated Docker environments. Before a proposed action runs,
+the arbiter can let it proceed, ask for clarification, or intervene.
 
-## Test coverage
+## Evaluation
 
-[Coverage workflow and PR reports](https://github.com/UofT-CSC490-F2026/ALIGN/actions/workflows/coverage.yml)
+We compared five policies on two CooperBench tasks from the Click repository:
+no arbiter, monitoring only, rule-based arbitration, pretrained Qwen3.5-9B,
+and Qwen3.5-9B fine-tuned with LoRA. A trial counted as a joint success when
+the merged code passed the hidden tests for both assigned features.
+
+On task2956, fine-tuning reduced the share of proposed actions held back from
+64% to 24%. Both features passed in 11 of 24 fine-tuned trials, 0 of 8
+pretrained trials, and 15 of 24 trials without an arbiter. On task2800, each
+learned arbiter saw one merge conflict in eight trials, compared with three
+in eight without an arbiter. The small sample and variation across runs
+limit conclusions about when intervention improves outcomes.
+[Full results and limitations](results/live-20261201/README.md)
+
+## Getting started
+
+- [Run a local example](runner/QUICKSTART.md) with scripted agents and inspect the event log. The mock run requires no cloud credentials.
+- [Run a live experiment](runner/EXPERIMENTS.md) with Docker for task execution and Modal for model inference.
+- [Train or evaluate the arbiter](arbiter_training/README.md) using reviewed decisions and the Qwen adapter.
+
+The team's [AWS infrastructure](infra/) is defined in Terraform.
+
+## Testing
+
+Pull requests report line and branch coverage. CI enforces 100% executable
+line coverage and refreshes the table after successful test runs on pushes
+to `a5` and `final-project`. The [coverage workflow](.github/workflows/coverage.yml)
+specifies the test suite, dependencies, and integration fixtures.
 
 <!-- project-coverage:start -->
 
@@ -17,19 +44,3 @@ the [experiment launcher](runner/EXPERIMENTS.md) and the
 | Branches | 1611 | 1618 | 99.57% |
 
 <!-- project-coverage:end -->
-
-The table shows line and branch coverage for the runner, pipeline scripts, EC2
-container runner and infrastructure data-path helpers. PR checks publish a
-summary and JSON report. Pushes to `a5` and `final-project` refresh the table
-when the suite passes. A separate check enforces 100% line coverage.
-
-```sh
-python -m pip install -r requirements-coverage.txt
-python -m pytest scripts/tests infra/modules/compute/tests infra/tests/e2e --cov -ra --cov-report=term-missing
-```
-
-For the same integration tests as CI, point `ALIGN_TEST_DATABASE_URL` at a
-disposable PostgreSQL database with the repository migrations applied. Pull the
-pinned Click image from the workflow and set `ALIGN_TEST_DOCKER_IMAGE` to its
-digest reference. The integration tests use local Docker and do not require
-model inference. Without these fixtures, pytest reports the corresponding skips.
