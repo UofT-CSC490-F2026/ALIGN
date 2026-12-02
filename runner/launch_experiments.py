@@ -38,6 +38,18 @@ RETRY_STATUS = {"000", "429", "500", "502", "503", "504"}
 FENCE = re.compile(r"```[A-Za-z0-9_-]*\s*")
 
 
+def harness_commit():
+    """The commit this code runs from, with -dirty when files differ from it; None outside a Git checkout."""
+    root = Path(__file__).resolve().parent.parent
+    try:
+        commit, status = (subprocess.run(["git", *command], cwd=root, capture_output=True, text=True,
+                                         timeout=10, check=True).stdout.strip()
+                          for command in (["rev-parse", "HEAD"], ["status", "--porcelain"]))
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return commit + ("-dirty" if status else "")
+
+
 def retryable(status, data):
     """No response, a rate limit or a server error is retried; any other HTTP error, such as a full context (400), is not."""
     return status in RETRY_STATUS or (status == "200" and data is None)
@@ -390,7 +402,7 @@ def main(argv=None):
         parser.error(str(error))
 
     plan = {
-        "schema_version": 1, "mode": "live" if args.live else "mock",
+        "schema_version": 1, "mode": "live" if args.live else "mock", "harness_commit": harness_commit(),
         "tasks_sha256": digest(args.tasks), "trials": trials,
         "agent_model": args.agent_model, "agent_revision": args.agent_revision,
         **({"agent_endpoint": args.agent_endpoint} if args.agent_endpoint else {}),

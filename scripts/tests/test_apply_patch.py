@@ -76,6 +76,34 @@ class ApplyPatchTests(unittest.TestCase):
         self.assertFalse(Path("new.py").exists())
         self.assertEqual(Path("core.py").read_text(), before)
 
+    def test_a_failed_write_leaves_every_file_as_it_was(self):
+        Path("a.py").write_text("a = 1\n", encoding="utf-8")
+        real = os.fdopen
+        calls = []
+
+        def flaky(handle, *args, **kwargs):
+            calls.append(handle)
+            if len(calls) == 2:
+                os.close(handle)
+                raise OSError("No space left on device")
+            return real(handle, *args, **kwargs)
+
+        text = patch_text("*** Update File: a.py", "@@", "-a = 1", "+a = 2", "*** Add File: b.py", "+b = 1")
+        with patch("runner.apply_patch.os.fdopen", side_effect=flaky):
+            code, _, err = self.run_main(text)
+        self.assertEqual(code, 1)
+        self.assertIn("No space left", err)
+        self.assertEqual(Path("a.py").read_text(), "a = 1\n")
+        self.assertFalse(Path("b.py").exists())
+        self.assertEqual([name for name in os.listdir(".") if name.startswith(".apply_patch-")], [])
+
+    def test_file_permissions_are_kept(self):
+        os.chmod("core.py", 0o755)
+        apply(patch_text("*** Update File: core.py", "@@", "-    return 1", "+    return 3"))
+        self.assertEqual(os.stat("core.py").st_mode & 0o777, 0o755)
+        apply(patch_text("*** Add File: fresh.py", "+x"))
+        self.assertEqual(os.stat("fresh.py").st_mode & 0o777, 0o644)
+
     def test_add_then_delete_in_one_patch_leaves_nothing(self):
         apply(patch_text("*** Add File: tmp.py", "+x", "*** Delete File: tmp.py"))
         self.assertFalse(Path("tmp.py").exists())

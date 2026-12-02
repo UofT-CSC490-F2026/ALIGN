@@ -373,6 +373,14 @@ class MainTests(unittest.TestCase):
                 with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
                     main(argv)
 
+    def test_plan_records_the_harness_commit(self):
+        printed = io.StringIO()
+        with redirect_stdout(printed):
+            main(self.base())
+        self.assertRegex(json.loads(printed.getvalue())["harness_commit"] or "", r"^[0-9a-f]{40}(-dirty)?$")
+        with patch.object(launcher.subprocess, "run", side_effect=OSError("no git")):
+            self.assertIsNone(launcher.harness_commit())
+
     def test_agent_context_must_leave_room_for_the_reply(self):
         with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
             main(self.base("--agent-context", "4000"))

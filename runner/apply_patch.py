@@ -5,7 +5,9 @@ Agents that inserted code with sed broke Python indentation, so the images ship 
 It reads the patch from a file argument or from stdin.
 """
 import os
+import shutil
 import sys
+import tempfile
 
 FORMAT = "*** Begin Patch\n*** Update File: path\n@@\n context\n-old line\n+new line\n*** End Patch"
 HEADERS = ("*** Update File", "*** Add File", "*** Delete File")
@@ -114,7 +116,11 @@ def sections(text):
 
 
 def apply(text):
-    """Apply every file section, writing nothing unless all of them succeed."""
+    """Apply every file section; a patch that does not apply, or a file that cannot be written, changes nothing.
+
+    New contents are first written to temporary files next to their targets, then renamed over them.
+    Each rename is atomic; together they are not one transaction, but renames do not need free space.
+    """
     staged, messages = {}, []
 
     def current(path):
@@ -138,14 +144,28 @@ def apply(text):
         else:
             staged[path], count = updated(path, current(path), body)
             messages.append(f"updated {path} ({count} hunk(s))")
+    temporary = {}
+    try:
+        for path, content in staged.items():
+            if content is None:
+                continue
+            os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+            handle, temporary[path] = tempfile.mkstemp(dir=os.path.dirname(path) or ".", prefix=".apply_patch-")
+            with os.fdopen(handle, "w", encoding="utf-8") as stream:
+                stream.write(content)
+    except OSError:
+        for temp in temporary.values():
+            os.remove(temp)
+        raise
+    for path, temp in temporary.items():
+        if os.path.exists(path):
+            shutil.copymode(path, temp)
+        else:
+            os.chmod(temp, 0o644)
+        os.replace(temp, path)
     for path, content in staged.items():
-        if content is None:
-            if os.path.exists(path):
-                os.remove(path)
-            continue
-        os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
-        with open(path, "w", encoding="utf-8") as stream:
-            stream.write(content)
+        if content is None and os.path.exists(path):
+            os.remove(path)
     return messages
 
 

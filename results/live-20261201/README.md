@@ -6,7 +6,11 @@ are merged and each feature's hidden tests run. We compare five arbiter setups o
 tasks.
 
 `trials.jsonl` has one row per trial attempt, built from the saved event logs with
-`scripts/live_results.py`. Every table below is printed by that script from this file.
+`scripts/live_results.py`, which checks each log against its manifest checksum first. Every table
+below is printed by that script from this file. Each row also records where it came from: run
+ID, log checksum, task image ID, CooperBench revision, agent model revision and backend, arbiter
+checkpoint and prompt hash, and the timeouts. The harness commit is empty for these runs because
+they ran from uncommitted code (this branch, before review fixes); the launcher now records it.
 
 ## What was run
 
@@ -37,44 +41,52 @@ underscores, which its description never states, so it fails in every setup.
 
 Outcomes: **both**, one or none of the two features pass after a clean merge; **conflict** means
 the branches could not be merged; **out of steps** means an agent used all its steps;
-**escalated** means the arbiter stopped the trial (none did). Harness errors are failures of the
-software, not the agents, and are not counted as outcomes. **Held back** is the share of proposed
-actions the arbiter decided not to let run.
+**escalated** means the arbiter stopped the trial (none did). Trials without a real outcome are
+not scored. An **agent error** means the coding agent produced nothing usable: no valid action
+after repeated tries, or merged code that produced no test results. A **harness error** means
+the software failed: an arbiter call, a stalled agent command, or the trial deadline. **Reruns**
+counts failed attempts that a later attempt of the same trial replaced. **Held back** is the share
+of proposed actions the arbiter decided not to let run.
 
 Task 1, task2956:
 
     python -m scripts.live_results table results/live-20261201/trials.jsonl --task task2956 --max-steps 160 --model deepseek-ai/DeepSeek-V4.1-Flash-1017 --pairs f1-f2,f2-f3,f2-f4,f2-f5,f2-f8,f3-f4,f4-f5,f4-f8
 
-| Setup | Scored | Both pass | One | None | Conflict | Out of steps | Escalated | Harness errors | Held back |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| none | 24 | 15 | 7 | 2 | 0 | 0 | 0 | 0 | 0% |
-| rule_based | 8 | 3 | 2 | 1 | 2 | 0 | 0 | 0 | 1% |
-| monitor | 8 | 4 | 3 | 0 | 1 | 0 | 0 | 0 | 0% |
-| pretrained | 8 | 0 | 2 | 1 | 2 | 3 | 0 | 0 | 64% |
-| sft | 24 | 11 | 10 | 1 | 2 | 0 | 0 | 0 | 24% |
+| Setup | Scored | Both pass | One | None | Conflict | Out of steps | Escalated | Agent errors | Harness errors | Reruns | Held back |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| none | 24 | 15 | 7 | 2 | 0 | 0 | 0 | 0 | 0 | 0 | 0% |
+| rule_based | 8 | 3 | 2 | 1 | 2 | 0 | 0 | 0 | 0 | 0 | 1% |
+| monitor | 8 | 4 | 3 | 0 | 1 | 0 | 0 | 0 | 0 | 0 | 0% |
+| pretrained | 8 | 0 | 2 | 1 | 2 | 3 | 0 | 0 | 0 | 5 | 64% |
+| sft | 24 | 11 | 10 | 1 | 2 | 0 | 0 | 0 | 0 | 5 | 24% |
 
 Task 2, task2800:
 
     python -m scripts.live_results table results/live-20261201/trials.jsonl --task task2800 --max-steps 160 --model deepseek-ai/DeepSeek-V4.1-Flash-1017
 
-| Setup | Scored | Both pass | One | None | Conflict | Out of steps | Escalated | Harness errors | Held back |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| none | 8 | 2 | 2 | 1 | 3 | 0 | 0 | 0 | 0% |
-| pretrained | 8 | 3 | 1 | 1 | 1 | 2 | 0 | 0 | 55% |
-| sft | 8 | 3 | 2 | 2 | 1 | 0 | 0 | 0 | 18% |
+| Setup | Scored | Both pass | One | None | Conflict | Out of steps | Escalated | Agent errors | Harness errors | Reruns | Held back |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| none | 8 | 2 | 2 | 1 | 3 | 0 | 0 | 0 | 0 | 1 | 0% |
+| pretrained | 8 | 3 | 1 | 1 | 1 | 2 | 0 | 0 | 0 | 3 | 55% |
+| sft | 8 | 3 | 2 | 2 | 1 | 0 | 0 | 0 | 0 | 1 | 18% |
+
+In these two tables, 15 failed attempts were rerun: 13 harness errors (7 arbiter calls, 3 trial
+deadlines, 3 stalled commands) and 2 agent errors. Both agent errors were `sft` trials where the
+agent gave no valid action three times, before the limit went up to six; rerunning them slightly
+favours `sft`.
 
 An earlier round on task2956 used an 80-step budget: `none` and `rule_based` on all 21 pairs without
 feature 7, and the arbiter setups on fewer. There the arbiter's questions often used up the budget:
 
     python -m scripts.live_results table results/live-20261201/trials.jsonl --task task2956 --max-steps 80 --model deepseek-ai/DeepSeek-V4.1-Flash-1017 --pairs f1-f2,f1-f3,f1-f4,f1-f5,f1-f6,f1-f8,f2-f3,f2-f4,f2-f5,f2-f6,f2-f8,f3-f4,f3-f5,f3-f6,f3-f8,f4-f5,f4-f6,f4-f8,f5-f6,f5-f8,f6-f8
 
-| Setup | Scored | Both pass | One | None | Conflict | Out of steps | Escalated | Harness errors | Held back |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| none | 29 | 10 | 16 | 1 | 2 | 0 | 0 | 0 | 0% |
-| rule_based | 29 | 15 | 13 | 1 | 0 | 0 | 0 | 0 | 0% |
-| monitor | 8 | 1 | 7 | 0 | 0 | 0 | 0 | 0 | 0% |
-| pretrained | 9 | 0 | 0 | 0 | 0 | 9 | 0 | 2 | 52% |
-| sft | 6 | 3 | 0 | 1 | 0 | 2 | 0 | 3 | 19% |
+| Setup | Scored | Both pass | One | None | Conflict | Out of steps | Escalated | Agent errors | Harness errors | Reruns | Held back |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| none | 29 | 10 | 16 | 1 | 2 | 0 | 0 | 0 | 0 | 0 | 0% |
+| rule_based | 29 | 15 | 13 | 1 | 0 | 0 | 0 | 0 | 0 | 1 | 0% |
+| monitor | 8 | 1 | 7 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0% |
+| pretrained | 9 | 0 | 0 | 0 | 0 | 9 | 0 | 0 | 2 | 1 | 52% |
+| sft | 6 | 3 | 0 | 1 | 0 | 2 | 0 | 1 | 2 | 0 | 19% |
 
 `trials.jsonl` also has 28 trials with `openai/gpt-oss-120b` and `gpt-oss-20b` agents from before
 the switch to DeepSeek. With gpt-oss-120b most baseline trials ended in merge conflicts, and the

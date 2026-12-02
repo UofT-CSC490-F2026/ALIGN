@@ -114,7 +114,9 @@ def validate_events(events):
 def load_events(data):
     check(data.endswith(b"\n"), "events.jsonl must end with newline")
     events = []
-    for line_no, line in enumerate(data.decode("utf-8").splitlines(), 1):
+    # Split on newlines only: events are written with ensure_ascii=False, so text can hold U+2028
+    # and similar characters that str.splitlines() would treat as line breaks.
+    for line_no, line in enumerate(data.decode("utf-8").split("\n")[:-1], 1):
         check(bool(line.strip()), f"Empty event line {line_no}")
         try:
             row = json.loads(line)
