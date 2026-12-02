@@ -13,8 +13,8 @@ the [experiment launcher](runner/EXPERIMENTS.md) and the
 
 | Scope | Covered | Total | Coverage |
 | --- | ---: | ---: | ---: |
-| Executable lines | 3932 | 4041 | 97.30% |
-| Branches | 1330 | 1392 | 95.55% |
+| Executable lines | 4490 | 4490 | 100.00% |
+| Branches | 1587 | 1594 | 99.56% |
 
 <!-- project-coverage:end -->
 
