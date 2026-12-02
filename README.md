@@ -33,7 +33,7 @@ The team's [AWS infrastructure](infra/) is defined in Terraform.
 
 Pull requests report line and branch coverage. CI enforces 100% executable
 line coverage and refreshes the table after successful test runs on pushes
-to `a5` and `final-project`. The [coverage workflow](.github/workflows/coverage.yml)
+to `a5`, `final-project`, and `main`. The [coverage workflow](.github/workflows/coverage.yml)
 specifies the test suite, dependencies, and integration fixtures.
 
 <!-- project-coverage:start -->
