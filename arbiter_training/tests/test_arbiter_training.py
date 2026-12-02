@@ -325,6 +325,66 @@ def test_modal_arbiter_offline_interface():
             inference.ModalArbiter(remote_model=remote, **kwargs)
 
 
+
+def big_observation():
+    observation = contract.observation_from_checkpoint({
+        "schema_version": 1, "task": task(), "agent_id": "agent1",
+        "sequence_number": 3, "proposal": {"action": {"tool": "bash", "command": "cat " + "x" * 9000},
+                                           "files_touched": []}, "prior_events": []})
+    observation["agent_goals"] = {"agent1": "goal " * 800, "agent2": "other " * 800}
+    observation["repository_state"] = {"workspaces": {"agent1": {"diff": "+line\n" * 3000}}}
+    return observation
+
+
+def test_oversized_observation_is_shortened_longest_text_first():
+    observation = big_observation()
+    fitted = inference._fit(observation, 16000)
+    assert len(json.dumps(fitted, ensure_ascii=False)) <= 16000
+    assert fitted["agent_goals"] == observation["agent_goals"]
+    assert "[shortened for the arbiter]" in fitted["repository_state"]["workspaces"]["agent1"]["diff"]
+    assert observation["proposed_action"]["action"]["command"].endswith("x" * 100)
+    assert set(fitted) == set(observation)
+    small = inference._fit(observation, 2000)
+    assert "[shortened for the arbiter]" in small["agent_goals"]["agent1"]
+    unchanged = {"note": "short"}
+    assert inference._fit(unchanged, 10) == unchanged
+
+
+class Flaky(FakeRemote):
+    def __init__(self, outputs, failures):
+        super().__init__(outputs)
+        self.failures, self.calls = list(failures), []
+
+    def remote(self, prompts):
+        self.calls.append(len(prompts[0][1]["content"]))
+        if self.failures:
+            raise self.failures.pop(0)
+        return super().remote(prompts)
+
+
+def test_arbiter_retries_with_a_smaller_input_and_after_dropped_connections(monkeypatch):
+    sleeps = []
+    monkeypatch.setattr(inference.time, "sleep", sleeps.append)
+    observation = big_observation()
+    expected = contract.decision_for_observation("continue", "Safe", observation)
+    remote = Flaky([{"text": json.dumps(expected)}],
+                   [ValueError("Arbiter context exceeds 8192 tokens"), ConnectionError("reset"), OSError("closed")])
+    assert inference.ModalArbiter(remote_model=remote).decide(observation) == expected
+    assert remote.calls[1] < remote.calls[0]
+    assert sleeps == [10, 20]
+
+
+def test_arbiter_gives_up_on_repeated_or_unrelated_errors(monkeypatch):
+    monkeypatch.setattr(inference.time, "sleep", lambda seconds: None)
+    observation = big_observation()
+    cases = ((ValueError("bad prompt"), ValueError), (TimeoutError(), TimeoutError),
+             ([ValueError("context exceeds")] * 4, ValueError), ([ConnectionError("down")] * 4, ConnectionError))
+    for failures, error in cases:
+        remote = Flaky([], failures if isinstance(failures, list) else [failures])
+        with pytest.raises(error):
+            inference.ModalArbiter(remote_model=remote).decide(observation)
+
+
 def test_synthetic_record_preserves_provenance(tmp_path, monkeypatch, capsys):
     case = ("sample", "Earlier observation", "git diff", "continue", "Read only")
     row = synthetic.build_record(0, case, task())

@@ -103,6 +103,14 @@ class CodingModelTests(unittest.TestCase):
         self.assertTrue(qwen.llm.seen[0]["enable_thinking"] is False)
         self.assertNotIn("enable_thinking", other.llm.seen[0])
 
+    def test_gpt_oss_prompt_goes_straight_to_the_final_channel(self):
+        model = self.model("openai/gpt-oss-120b")
+        prompts = []
+        generate = model.llm.generate
+        model.llm.generate = lambda batch, params, use_tqdm: prompts.extend(batch) or generate(batch, params, use_tqdm)
+        model.generate([], 10)
+        self.assertEqual(prompts, ["PROMPT<|channel|>final<|message|>"])
+
     def test_prompt_over_the_context_limit_is_rejected(self):
         with self.assertRaisesRegex(ValueError, "context exceeds"):
             self.model(context=100, tokens=95).generate([], 10)
