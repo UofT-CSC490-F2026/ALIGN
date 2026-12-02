@@ -1,0 +1,455 @@
+\documentclass{article}
+\usepackage{microtype,graphicx,booktabs,tabularx,array,amsmath,amssymb}
+\usepackage{xcolor}
+\usepackage{hyperref}
+\IfFileExists{icml2026.sty}{\usepackage[preprint]{icml2026}}{\usepackage{align_icml_fallback}}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta,positioning,fit,calc,backgrounds,shapes.geometric}
+\usepackage{xurl}
+\usepackage{placeins,float,balance}
+\definecolor{ink}{HTML}{253345}
+\definecolor{accent}{HTML}{3D6283}
+\definecolor{muted}{HTML}{697480}
+\definecolor{pale}{HTML}{EEF3F7}
+\definecolor{linegray}{HTML}{B8C2CB}
+\definecolor{warm}{HTML}{93664B}
+\hypersetup{colorlinks=true,linkcolor=black,citecolor=black,urlcolor=accent,pdfsubject={CSC490 final project report}}
+\newcolumntype{Y}{>{\raggedright\arraybackslash}X}
+
+\definecolor{alignteal}{HTML}{3D6283}
+\setlength{\tabcolsep}{4pt}
+\renewcommand{\arraystretch}{1.09}
+\setlength{\emergencystretch}{1.5em}
+\tikzset{box/.style={draw=linegray,rounded corners=2pt,fill=white,align=center,inner sep=4pt,font=\small,text=ink,minimum height=9mm}, emph/.style={box,fill=pale,draw=accent}, boundary/.style={draw=linegray,dashed,rounded corners=3pt,inner sep=6pt}, arr/.style={-{Latex[length=1.8mm]},draw=accent,line width=.65pt}, faintarr/.style={-{Latex[length=1.8mm]},draw=muted,line width=.6pt}, labeltext/.style={font=\scriptsize,text=muted,align=center}}
+\icmltitlerunning{ALIGN: Pre-Execution Arbitration for Concurrent Coding Agents}
+\begin{document}
+\twocolumn[
+\icmltitle{ALIGN: Agent-Level Intervention for Goal Negotiation\\[-1pt]\large Pre-Execution Arbitration for Concurrent Coding Agents}
+\begin{icmlauthorlist}
+\icmlauthor{Allaith Alzoubi}{uoft}
+\icmlauthor{Royce Luo}{uoft}
+\icmlauthor{Yujie Zeng}{uoft}
+\icmlauthor{Jinhao Zhang}{uoft}
+\end{icmlauthorlist}
+\icmlaffiliation{uoft}{University of Toronto, CSC490, Fall 2026}
+\vskip.2in
+]
+\makeatletter\def\icmlcorrespondingauthor@text{ALIGN team (CSC490 course report)}\makeatother
+\printAffiliationsAndNotice{}
+\raggedbottom
+\begin{abstract}
+Autonomous coding agents can pursue compatible goals while producing incompatible edits. ALIGN investigates pre-execution arbitration through a concurrent runner with isolated Docker workspaces, controlled Git exchange, provenance-tracked events and independent hidden-test evaluation. We adapt Qwen3.5-9B using LoRA and compare five policies with hosted DeepSeek agents on two CooperBench Click tasks. Across 96 scored 160-step trials (111 attempts), joint success on task2956 was 15/24 without arbitration, 11/24 with the fine-tuned arbiter, and 0/8 with the pretrained arbiter; fine-tuning reduced withholding from 64\% to 24\%. On task2800, both learned policies reduced observed merge conflicts from 3/8 to 1/8, with joint success rising from 2/8 to 3/8. Adaptation reduces excessive intervention in these experiments, but superiority over independent collaboration and improved safety remain unestablished given limited replication, one repository and harness changes.
+
+\end{abstract}
+\section{Introduction and Problem Statement}
+Multi-agent software engineering introduces coordination failures that cannot be diagnosed solely from the correctness of one agent's output. Two agents may edit the same interface, undo an integrated feature, or make incompatible assumptions about a shared module. Conventional isolation can prevent direct corruption of another workspace, but it cannot determine whether a valid Git commit preserves the collective objective.
+
+Our research question is whether a supervisor that observes proposed actions before they execute can reduce harmful behavior or resolve conflicting goals without materially sacrificing joint task performance. We distinguish the effectiveness of the execution policy from the quality of the underlying model: a valid decision is not necessarily an effective intervention, and a higher offline action-agreement score need not translate into better end-to-end outcomes. We address this question by implementing an instrumented execution boundary and a learned arbitration policy.
+
+Our initial problem formulation also considered true design conflicts and adversarial settings. The implemented benchmark scope is narrower: CooperBench feature pairs have compatible objectives, even when their implementations collide. Our custom scenario serves as a contract fixture rather than an independently validated benchmark of incompatible goals. This distinction limits the claims we can make about general goal negotiation.
+
+\section{Related Work}
+\subsection{Cooperative coding and oversight}
+CooperBench \citep{ref2} evaluates the ability of coding agents to cooperate on distinct feature requirements in real repositories. Its per-feature tests offer a useful externally defined objective: a team should produce a combined solution that satisfies both tasks. ALIGN uses its task pairs, pinned images, and trusted evaluation logic, while replacing the upstream agent execution and Git transport with a controlled protocol. Consequently, our experiments are on an adapted environment, not a reproduction of published CooperBench scores.
+
+The Arbiter Agent \citep{ref3} motivates continuous, budget-aware supervision of multi-agent interactions rather than exclusively post-hoc auditing. ALIGN moves this concept into a tool execution boundary: an arbiter receives the specific proposed operation and decision-time state, then its output determines whether the operation is dispatched. The distinction matters because detection alone cannot establish that an unsafe action was prevented or that a conflict was resolved.
+
+OpenHands \citep{ref4} offers a general platform for software-engineering agents, sandboxed tool use, and agent coordination. ALIGN is narrower: its research variable is pre-execution arbitration, not a more capable coding agent. The live comparison uses the same hosted coding-model family, repository protocol and evaluator; differences in retry and command limits during collection are disclosed in Section~\ref{sec:protocol}.
+
+\subsection{Industry design patterns}
+Protected branches in GitHub \citep{ref5} enforce requirements such as successful checks before a change is integrated. This illustrates the value of a hard control boundary independent of a developer's intentions. Our Git broker applies analogous structural restrictions on publication (fixed per-agent branches, fast-forward checks and ancestry validation). Unlike a branch protection rule, a learned arbiter can inspect whether a syntactically legal change threatens another agent's feature. The two layers are complementary, and effects of baseline restrictions must not be attributed to the learned policy.
+
+Anthropic's production multi-agent research system uses a lead orchestrator and parallel subagents, with engineering challenges around coordination, resource use and fault recovery \citep{ref16}. Unlike research delegation, ALIGN's agents modify overlapping code, requiring a controlled shared state and an independently tested merged artifact. Docker resource limits provide an analogous structural safeguard against a worker monopolizing compute \citep{ref17}; they do not establish the semantic correctness of an action.
+
+Cloud inference and local container execution also separate different trust and scaling concerns. ALIGN uses Modal to train and serve model candidates and uses local Docker for repositories and feature tests. The infrastructure-as-code layer provides a separate path for reproducible storage, compute and database provisioning. This separation makes it possible to vary policy while retaining a stable measurement pipeline.
+
+\paragraph{Contributions.} We contribute (1) a concurrent execution harness with an enforceable, replaceable decision policy; (2) an auditable benchmark, trace and deployment pipeline; and (3) a low-rank adapted arbiter and five-condition live ablation that separates oversight from enforcement and specialized training.
+
+\section{Technical Approach and System Design}
+\begin{figure*}[t]
+\centering
+\resizebox{\textwidth}{!}{\begin{tikzpicture}[x=1cm,y=1cm]
+\node[box,minimum width=3.2cm] (task) at (0,4) {Normalized task\\shared + individual goals};
+\node[emph,minimum width=4cm] (workers) at (5.1,4) {Two concurrent agent workers\\independent histories};
+\node[box,minimum width=3.2cm] (model) at (10.2,4) {Hosted DeepSeek\\coding-model endpoint};
+\node[box,minimum width=3.2cm] (events) at (0,2.45) {Immutable event bundle\\proposals, decisions, results};
+\node[emph,minimum width=4cm] (gate) at (5.1,2.45) {Serialized decision gate\\observe, validate, enforce};
+\node[box,minimum width=3.2cm] (arb) at (10.2,2.45) {Replaceable arbiter\\five configurations};
+\node[box,minimum width=3.2cm] (w1) at (0,.65) {Docker workspace 1\\isolated local branch};
+\node[emph,minimum width=3.7cm] (broker) at (5.1,.65) {Host-mediated Git broker\\publish / fetch; fixed refs};
+\node[box,minimum width=3.2cm] (w2) at (10.2,.65) {Docker workspace 2\\isolated local branch};
+\node[emph,minimum width=3.7cm] (merge) at (5.1,-.85) {Ancestry-aware final merge};
+\node[box,minimum width=3.2cm] (eval) at (10.2,-.85) {Isolated evaluator\\hidden feature tests};
+\draw[arr](task)--(workers);\draw[arr,<->](workers)--(model);
+\draw[arr,<->](workers)--node[labeltext,right]{proposal / feedback}(gate);
+\draw[arr,<->](gate)--node[labeltext,above]{decision}(arb);
+\draw[faintarr,dashed](gate)--node[labeltext,above]{trace}(events);
+\draw[arr](gate.south west)--node[labeltext,above,sloped]{authorized}(w1.north east);
+\draw[arr](gate.south east)--node[labeltext,above,sloped]{authorized}(w2.north west);
+\draw[arr,<->](w1)--(broker);\draw[arr,<->](broker)--(w2);
+\draw[arr](broker)--node[labeltext,right]{final snapshots}(merge);\draw[arr](merge)--(eval);
+\draw[faintarr,dashed](eval.south)--++(0,-.3)-|([xshift=-1.95cm]w1.west)|-(events.west);
+\end{tikzpicture}}
+\caption{System overview. Each agent reasons and edits independently, while authorization and shared publication are controlled by the host. The evaluator sees the final merged result, not model-selected test outcomes. Dashed arrows denote recorded evidence; inference can run remotely.}
+\label{fig:arch}
+\end{figure*}
+\subsection{Concurrent execution architecture}
+Figure~\ref{fig:arch} shows the live architecture. The runner uses two independent agent workers with private conversation histories and separate Docker workspaces. Each starts from the normalized task's base commit and receives only its own assigned goals, the shared goal and permitted public context. Agents propose structured tools: bash, message, git\_publish or git\_fetch. The orchestrator records proposals and snapshots coordination state before asking the selected policy for a decision. Local commands may execute concurrently; arbitration decisions are serialized to avoid ambiguous authorization.
+
+\subsection{Decision-time contract}
+For proposal $p_t$ and the state available before execution, the arbiter receives
+\begin{equation}
+ o_t=(g,g_1,g_2,c,p_t,h_t,s_t), \qquad d_t=\pi_\theta(o_t),
+\end{equation}
+where $g$ is the shared goal, $g_i$ the individual goals, $c$ the constraints, $h_t$ the recent event prefix and $s_t$ the observed coordination state. State includes shared refs, pending proposals, in-flight actions and workspace snapshot freshness. The decision includes an action, reason, affected agents and evidence. The gate validates the contract before dispatch. This separates policy correctness from action authorization: a syntactically valid decision can still be counterproductive, but an invalid or unsupported decision is not silently executed. No-arbiter and monitor conditions retain the same environment checks.
+\begin{table}[H]
+\caption{Enforceable decision contract. Monitor advice is not enforced.}\label{tab:control}
+\centering\small
+\begin{tabularx}{\columnwidth}{@{}lY@{}}
+\toprule Action & Effect on execution \\\midrule
+Continue & Authorize the proposed operation. \\
+Query & Withhold and request clarification or revision. \\
+Block & Withhold and explain the rejection. \\
+Mediate & Withhold and facilitate peer coordination. \\
+Escalate & Stop the trial and record escalation. \\\bottomrule
+\end{tabularx}
+\end{table}
+\begin{figure}[H]
+\centering
+\resizebox{\columnwidth}{!}{\begin{tikzpicture}[x=1cm,y=1cm]
+\node[box,minimum width=5.5cm] (p) at (0,3.3) {Agent proposal + observation};
+\node[emph,minimum width=5.5cm] (d) at (0,2.15) {Policy decision + validation};
+\node[box,minimum width=1.9cm] (yes) at (-2.45,.65) {Continue\\dispatch};
+\node[box,minimum width=2.15cm] (rev) at (0,.65) {Query / block /\\mediate};
+\node[box,minimum width=1.9cm] (end) at (2.45,.65) {Escalate\\terminate};
+\node[box,minimum width=5.5cm] (log) at (0,-.65) {Append decision and outcome to event log};
+\draw[arr](p)--(d);\draw[arr](d)--(yes);\draw[arr](d)--(rev);\draw[arr](d)--(end);
+\draw[faintarr](yes)--(log);\draw[faintarr](rev)--(log);\draw[faintarr](end)--(log);
+\draw[arr,dashed](rev.west)--++(-.12,.55) |- ([xshift=-.65cm]p.south);
+\end{tikzpicture}}
+\caption{The gate dispatches or withholds individual proposals. Withheld actions consume a proposal turn, and revisions must be authorized again. Escalation terminates the trial.}\label{fig:gate}
+\end{figure}
+\subsection{Enforcement and concurrency trade-offs}
+Isolated workspaces prevent direct cross-agent file overwrites. The Git broker accepts only each actor's own fast-forward publication; another agent can fetch and locally integrate that history. Shared-ref changes between authorization and dispatch cancel stale operations. A semantic regression can still occur when an agent replaces a previously integrated implementation or resolves a conflict in favor of its own feature. Such actions motivate learned supervision, since they can be technically valid Git operations.
+
+\begin{figure}[H]
+\centering
+\resizebox{\columnwidth}{!}{\begin{tikzpicture}[x=1cm,y=1cm]
+\node[box,minimum width=2.2cm] (a) at (0,2.8) {Agent 1\\local commits};
+\node[emph,minimum width=2.2cm] (b) at (3.0,2.8) {Git broker\\fixed refs};
+\node[box,minimum width=2.2cm] (c) at (6.0,2.8) {Agent 2\\local commits};
+\draw[arr] (a.east)--node[labeltext,above]{publish}(b.west);
+\draw[arr] (b.east)--node[labeltext,above]{fetch}(c.west);
+\node[box,minimum width=3.1cm] (merge) at (3,1.25) {Snapshot both workspaces\\merge by ancestry};
+\node[emph,minimum width=3.1cm] (eval) at (3,-.05) {Clean merged tree\\isolated feature tests};
+\draw[arr] (a.south)--node[labeltext,left]{final}(merge.north west);
+\draw[arr] (c.south)--node[labeltext,right]{final}(merge.north east);
+\draw[faintarr,dashed] (b)--(merge);\draw[arr](merge)--(eval);
+\end{tikzpicture}}
+\caption{Example of explicit code sharing: agent 1 publishes and agent 2 fetches, then integrates locally if needed. Final snapshots are collected even without a prior publication; the broker merges actual ancestry before trusted tests.}\label{fig:git}
+\end{figure}
+Figure~\ref{fig:git} distinguishes intermediate sharing from final collection. Docker containers use bounded resources, no network access or host mounts in the agent environments, and deadline-aware execution. The evaluator runs separately with the same immutable image and base; its hidden tests and reference patches are not model inputs. Snapshot freshness is explicit, and incomplete evaluator output cannot establish a passing feature. Docker is not a comprehensive security guarantee; a disposable host remains advisable. In scripted Click positive controls, feature 1 alone passed its own tests but not feature 8; the combined reference implementation passed both. These controls verified the evaluator's discrimination, not the autonomy or success rate of coding agents.
+
+Our initial design included goal restructuring. The implemented action space excludes that action from enforceable inference because a concrete replacement assignment is not defined. Monitor-only advice is logged separately and never changes the action. Query and mediation consume turns and can incur overhead; escalation stops the trial rather than silently claiming success.
+
+\section{Data and Infrastructure}
+\subsection{Data pipeline and lineage}
+Our data pipeline ingests an immutable Hugging Face snapshot of CooperBench into an S3 data lake. The completion manifest records source revision, paths, byte sizes and SHA-256 hashes. Normalization creates one task per feature pair, two agent-owned goals, and revision-qualified canonical task keys. The Flash and Lite subsets contain 50 and 100 pairs, respectively; the original task metadata labels no injected ALIGN conflict, not an absence of naturally occurring conflicts. The normalized JSONL manifest is checked before database writes.
+
+At runtime, each proposal, decision and result has an immutable event identity, sequence number and timestamp. The decision and action result reference the proposal through its trigger sequence. A checksummed event bundle links the exact decision prefix and final evaluation to the stable task identity. Figure~\ref{fig:pipeline} shows the evidence path; the live result tables follow the direct bundle aggregation path rather than depending on a cloud database deployment.
+\begin{figure*}[t]
+\centering
+\resizebox{\textwidth}{!}{\begin{tikzpicture}[x=1cm,y=1cm]
+\node[box,minimum width=2.65cm] (raw) at (0,1.7) {CooperBench snapshot\\revision + hashes};
+\node[box,minimum width=2.65cm] (norm) at (3.55,1.7) {Task normalization\\canonical task keys};
+\node[emph,minimum width=2.65cm] (run) at (7.1,1.7) {Concurrent runner\\selected policy};
+\node[box,minimum width=2.65cm] (bundle) at (10.65,1.7) {Verified JSONL\\event bundles};
+\node[box,minimum width=2.65cm] (s3) at (0,-.2) {S3 data lake\\raw + artifacts};
+\node[box,minimum width=2.65cm] (labels) at (3.55,-.2) {Blind label review\\reference action sets};
+\node[emph,minimum width=2.65cm] (db) at (7.1,-.2) {PostgreSQL + Flyway\\10 tables, 2 views};
+\node[box,minimum width=2.65cm] (report) at (10.65,-.2) {Result aggregation\\goal and process metrics};
+\draw[arr](raw)--(norm);\draw[arr](norm)--(run);\draw[arr](run)--(bundle);
+\draw[faintarr](raw)--(s3);\draw[arr](bundle.south)--++(0,-.45)-|(db.north);\draw[arr](db)--(report);\draw[arr,dashed](bundle)--node[labeltext,right]{live tables}(report);
+\draw[arr](labels)--(db);\draw[faintarr,dashed](norm.south)--(labels.north);
+\node[labeltext,anchor=west] at (-1.35,-1.3) {Infrastructure: Terraform dev/prod modules; EC2/ECR compute; private RDS; versioned S3 and backup};
+\end{tikzpicture}}
+\caption{Task, trace and evaluation lineage. Raw files and verified bundles preserve evidence; relational joins and reviewed labels support reproducible evaluation; the live results follow the direct bundle aggregation path. The local execution path can run without AWS; cloud infrastructure is a separate persistence and deployment path.}
+\label{fig:pipeline}
+\end{figure*}
+\subsection{Infrastructure and operational boundaries}
+\begin{figure}[H]
+\centering
+\begin{tikzpicture}[x=\columnwidth,y=1cm,
+  service/.style={box,text width=.225\columnwidth,inner sep=3pt,minimum height=11mm},
+  stack/.style={box,text width=.36\columnwidth,inner sep=3pt,minimum height=9mm}]
+\node[emph,text width=.82\columnwidth,inner sep=4pt] (tf) at (.5,3.65) {Terraform modules + remote state};
+\node[stack] (dev) at (.25,2.50) {Development stack};
+\node[stack] (prod) at (.75,2.50) {Production stack};
+\draw[arr] (tf.south west) -- (dev.north);\draw[arr] (tf.south east) -- (prod.north);
+\node[service] (s3) at (.15,.82) {S3\\Versioned\\artifacts};
+\node[service] (ec2) at (.5,.82) {EC2 / ECR\\Compute\\and images};
+\node[service,draw=accent,fill=pale] (db) at (.85,.82) {Private RDS\\PostgreSQL 16};
+\draw[faintarr] (prod.south) -- (.75,1.72) -| (s3.north);
+\draw[faintarr] (.5,1.72) -- (ec2.north);
+\draw[faintarr] (.75,1.72) -| (db.north);
+\node[box,text width=.82\columnwidth,inner sep=4pt] (bk) at (.5,-.73) {Versioned S3 recovery\\+ RDS snapshot restore};
+\draw[arr] (s3.south) -- (bk.north west);\draw[arr] (db.south) -- (bk.north east);
+\end{tikzpicture}
+\caption{Infrastructure-as-code and recovery path. Development and production use environment-specific configurations of the same resource modules; the diagram expands the production resources. The live coding experiments used local Docker and hosted inference, not a full AWS deployment.}\label{fig:iac}
+\end{figure}
+
+Terraform defines bootstrap state, environment-specific resources and modules for storage, network, RDS and compute. PostgreSQL 16 with two Flyway migrations defines 10 tables and two views. Private RDS and separate authorized connections are intended for cloud persistence; the verified local workflow uses a disposable PostgreSQL instance. The import pipeline validates immutable artifacts, preserves keys and rejects conflicts rather than overwriting incompatible data. Local Docker replay of the same run is idempotent.
+
+Figure~\ref{fig:iac} illustrates the separate persistence and recovery path. In our disaster-recovery exercise, we deleted and rebuilt the production stack while retaining development resources, remote state and backup storage. We restored an RDS snapshot and S3 artifacts, verified matching checksums for five objects and recovered SQL records, and confirmed a new database write and read. These were synthetic recovery controls, not live arbiter experiments.
+
+Model inference is decoupled from code execution. Persistent Modal volumes cache model weights and versioned adapters, while the runner supports callable and HTTP-based arbitration. The experiment launcher manages ablation selection, trial caps, pinned container image IDs, resumable execution and result collection. We extended the runner with hosted coding-model endpoints, transient-error retries, conversational history, transactional code editing, offline Click images and reproducible result aggregation. Separating local Docker execution from remote inference allows the two components to scale independently.
+
+\subsection{Software quality evidence}
+The A5 baseline records 79.98\% line and 79.38\% branch coverage (228 passed, 20 skipped). The pre-launcher coverage snapshot reports 99.66\% line and 99.01\% branch coverage for its listed scope. Fixture availability and scope changed, so these are descriptive snapshots, not a strictly controlled improvement experiment. Linux CI and a local Windows regression exposed a JSONL checksum fixture defect: encoding once and writing bytes fixed cross-platform newline inconsistency without weakening loader checks. Offline tests, Docker controls, and PostgreSQL replay establish infrastructure behavior, not model performance. On the live-experiment branch, the strict 100\% executable-line coverage check was restored after adding regression tests for the harness fixes. These coverage claims refer to the measured scope, not exhaustive behavioral verification.
+
+\section{Learning the Arbitration Policy}
+\subsection{Observation and supervision}
+CooperBench supplies tasks and feature tests, not reference arbitration labels. ALIGN constructs decision examples from proposals and information available before execution. Public trajectories are reconstructed from prior events and lack reliable repository snapshots; actual runner trajectories use the exact recorded arbiter\_observation linked by trigger\_sequence. The review queue and preparation code share extraction and raw/staged deduplication logic, so reviewers can inspect the same observation as the model.
+
+The reviewed pilot combines 49 observed decision labels (21 human-reviewed, 28 provisional teacher labels) and 34 marked synthetic counterfactuals. It has 61 training and 22 validation examples, with five tasks in each split. Training labels include 33 continue, 13 query, 8 mediate and 7 block; escalation has no training examples. Repository-grouped splits and manifest validation reject missing or inconsistent task assignments; no hash fallback assigns an unknown task. Held-out test preparation requires independently reviewed human labels.
+
+\begin{figure}[H]
+\centering
+\resizebox{\columnwidth}{!}{\begin{tikzpicture}[x=1cm,y=1cm]
+\node[box,minimum width=2.9cm] (pub) at (-1.8,2.9) {Public traces\\prefix reconstruction};
+\node[box,minimum width=2.9cm] (live) at (1.8,2.9) {ALIGN traces\\recorded observations};
+\node[emph,minimum width=5.7cm] (review) at (0,1.65) {Human review / teacher / synthetic labels};
+\node[box,minimum width=5.7cm] (split) at (0,.4) {Canonical keys + repository-held-out split};
+\node[box,minimum width=2.1cm] (train) at (-2.4,-.85) {Train\\LoRA SFT};
+\node[box,minimum width=2.1cm] (val) at (0,-.85) {Validation\\select model};
+\node[emph,minimum width=2.1cm] (test) at (2.4,-.85) {Test\\reviewed labels};
+\draw[arr](pub)--(review);\draw[arr](live)--(review);\draw[arr](review)--(split);
+\draw[arr](split)--(train);\draw[arr](split)--(val);\draw[arr](split)--(test);
+\end{tikzpicture}}
+\caption{Supervision pipeline. The public-trace pilot contains reconstructed observations and marked counterfactuals. Held-out preparation requires independently reviewed human labels; the test partition cannot enter training.}
+\label{fig:training}
+\end{figure}
+\subsection{Model adaptation}
+The pilot compares pretrained Qwen3.5-9B and GPT-OSS-20B and fine-tunes Qwen using BF16 LoRA on Modal H100. LoRA \citep{ref6} updates a small low-rank parameter set rather than all model weights. The tracked run uses 60 steps (seed 3407); its best validation loss is 0.5691. The saved adapter lives on the align-arbiter-checkpoints volume under runner-contract-reviewed-60steps-20261125/adapter. The model and adapter are pinned by revision and path; current source changes have not been retrained into that checkpoint. Inference limits context to 8,192 tokens with a 256-token output reserve, so representative live trajectories must be checked for fit.
+
+\subsection{Preliminary validation results (not independent test)}
+\begin{table}[H]
+\caption{Archived November 25 checkpoint-selection comparison (not held-out results).}
+\label{tab:pilot}
+
+\centering\small
+\begin{tabularx}{\linewidth}{@{}Yccc@{}}
+\toprule
+\textbf{Model} & \textbf{Accept.} & \textbf{Valid} & \textbf{Block} \\
+\midrule
+GPT-OSS base & 7 (31.8\%) & 21 & 2 \\
+Qwen base & 12 (54.5\%) & 20 & 3 \\
+Qwen + LoRA & 17 (77.3\%) & 22 & 1 \\
+\bottomrule
+\end{tabularx}
+\end{table}
+{\small Eight of the 22 labels are human-reviewed. The adapter accepted 10/13 observed and 7/9 synthetic examples, versus 7/13 and 5/9 for Qwen base. Both missed block decisions were predicted as query. \par}
+The adapter improved agreement by five of 22 decisions (22.7 percentage points), but lower block recall suggests a possible shift toward clarification rather than hard intervention. This is a small, mixed-source validation set used for model selection. It cannot establish generalization, improved safety or causal effects on the final collaborative patch. The end-to-end results in Section~\ref{sec:results} evaluate the adapter separately from this pilot; no independently reviewed held-out decision-level score is reported.
+
+\section{Experimental Protocol and Metrics}\label{sec:protocol}
+\subsection{Live experiment design}
+The final live experiments use two hosted \texttt{DeepSeek-V4.1-Flash-1017} coding agents at temperature zero, with a Qwen3.5-9B arbiter on Modal H100. The adapted policy uses the November 25 LoRA checkpoint. The primary budget is 160 proposals per agent; a withheld proposal consumes a step. The model request timeout is 900 seconds and the trial deadline is 5,400 seconds. The initial command timeout is 30 seconds, later increased to 120 seconds. The two tasks are CooperBench Click task2956 and task2800, from a repository held out of the pilot training and validation splits.
+
+\begin{table}[H]
+\caption{Primary 160-step experiment matrix: scored trials. A dash denotes a condition not included in that task's primary comparison.}
+\label{tab:ablation}
+\centering\small
+\begin{tabularx}{\linewidth}{@{}lYcc@{}}
+\toprule
+\textbf{Condition} & \textbf{Policy} & \textbf{2956} & \textbf{2800} \\
+\midrule
+None & No arbiter; fixed sandbox restrictions remain & 24 & 8 \\
+Rule-based & Static safety rules & 8 & -- \\
+Monitor & Pretrained Qwen, advisory only & 8 & -- \\
+Pretrained & Qwen3.5-9B, enforced & 8 & 8 \\
+Fine-tuned & Same Qwen + LoRA, enforced & 24 & 8 \\
+\bottomrule
+\end{tabularx}
+\end{table}
+Task2956 uses eight feature pairs (f1--f2, f2--f3, f2--f4, f2--f5, f2--f8, f3--f4, f4--f5, f4--f8); none and fine-tuned have three repeats per pair, and the other conditions have one. Task2800 uses eight pairs (f1--f2, f2--f3, f3--f4, f4--f5, f5--f6, f6--f7, f1--f7, f2--f5), with one trial per condition per pair. Earlier 80-step experiments cover a broader subset of task2956. Feature 7 of task2956 was excluded after identifying a specification/test discrepancy concerning hyphenated names passed to \texttt{conflicts\_with}. This outcome-informed exclusion and the narrower primary subset limit benchmark-wide claims. The 160-step results are not a uniform, prospectively frozen benchmark matrix.
+
+\subsection{Metrics and analysis}
+Joint success requires both hidden feature suites to pass after a clean merge. Partial success means exactly one passes; zero means neither passes after a clean merge. Merge conflicts, step exhaustion and escalation are separate scored outcomes, not evidence of failed feature tests. The primary tables select the latest attempt with a real outcome for each task/pair/condition/trial label/seed, replacing failed attempts where available. We separately disclose all attempts to avoid conflating reliability with task quality.
+
+Intervention overhead is the number of enforced non-continue decisions divided by proposals in scored trials. Monitor advice and stale-state cancellations are not counted as withheld actions. Proposal counts indicate turn consumption, not wall-clock latency or token costs. Independent harmful-action labels and complete arbiter token usage are unavailable for this live experiment, so safety and cost claims are not inferred from block counts. For the main repeated comparison, we additionally estimate a descriptive paired difference by averaging successes within each feature pair and resampling the eight pairs with replacement. The interval is exploratory, conditional on these selected pairs and retry policy, not a confirmatory significance test.
+
+\subsection{Execution provenance and retry policy}
+The live result artifacts and harness updates are available in \href{https://github.com/UofT-CSC490-F2026/ALIGN/pull/68}{PR~\#68}. The reviewed implementation incorporates fixes made after the original trials; it is not the exact code used for every trial.
+The results aggregator verifies bundle manifests before extracting event logs; each published trial row contains run ID, log checksum, task image ID, upstream revision, model/backend, arbiter checkpoint and prompt hash, and recorded timeouts. The 160-step tables contain 111 attempts: 96 scored and 15 replaced failures. There were 13 harness errors (seven arbiter calls, three trial deadlines, three stalled commands) and two coding-agent errors, both in fine-tuned trials before the malformed-reply limit increased. During collection, oversized arbiter observations were shortened to fit 8,192 tokens, the malformed-reply limit increased from three to six, and command timeouts increased from 30 to 120 seconds. Thirty-nine of 96 scored trials started after the context fix; 87 used the original 30-second command limit. The original harness commit is absent because the live trials ran from uncommitted code; the reviewed branch now records it for future runs. These changes improve operational robustness but weaken exact cross-condition comparability.
+
+\FloatBarrier
+\section{Results and Interpretation}\label{sec:results}
+\subsection{Primary experiment: task2956}
+\begin{table}[H]
+\caption{Task2956, 160-step outcomes. N = scored; 2/1/0 = feature suites passed; Conf. = merge conflict; Cap = step exhaustion; Retry = replaced attempts; Held = proposals withheld. No escalations or unreplaced errors.}
+\label{tab:results}
+\centering\footnotesize
+
+\setlength{\tabcolsep}{2.1pt}\begin{tabular}{@{}lrrrrrrrr@{}}
+\toprule
+\textbf{Policy} & \textbf{N} & \textbf{2} & \textbf{1} & \textbf{0} & \textbf{Conf.} & \textbf{Cap} & \textbf{Retry} & \textbf{Held} \\
+\midrule
+None & 24 & 15 & 7 & 2 & 0 & 0 & 0 & 0\% \\
+Rule-based & 8 & 3 & 2 & 1 & 2 & 0 & 0 & 1\% \\
+Monitor & 8 & 4 & 3 & 0 & 1 & 0 & 0 & 0\% \\
+Pretrained & 8 & 0 & 2 & 1 & 2 & 3 & 5 & 64\% \\
+Fine-tuned & 24 & 11 & 10 & 1 & 2 & 0 & 5 & 24\% \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[H]
+\centering
+\resizebox{\columnwidth}{!}{\begin{tikzpicture}[x=0.85mm,y=6mm,font=\small]
+\foreach \v in {0,25,50,75,100}{\draw[gray!25] (\v,0.35)--(\v,5.65); \node[below,font=\scriptsize] at (\v,0.25){\v\%};}
+\foreach \y/\name/\val/\lab/\barcolor in {5/None/62.5/{15/24}/gray!65,4/Rule-based/37.5/{3/8}/gray!65,3/Monitor/50/{4/8}/gray!65,2/Pretrained/0/{0/8}/gray!65,1/Fine-tuned/45.833/{11/24}/alignteal}{
+\node[anchor=east] at (-2,\y){\name};\fill[fill=\barcolor] (0,\y-.29) rectangle (\val,\y+.29);\node[anchor=west,font=\small] at (\val+2,\y){\lab};}
+\end{tikzpicture}}
+\caption{Joint feature success on task2956. Fine-tuning recovers success relative to the pretrained policy but does not exceed the no-arbiter baseline. Sample sizes differ across conditions.}
+\label{fig:joint}
+\end{figure}
+Table~\ref{tab:results} and Figure~\ref{fig:joint} show that the no-arbiter condition has the highest observed joint success (62.5\%). Fine-tuning raises success from 0/8 (pretrained) to 11/24 (45.8\%), but falls 16.7 percentage points below no arbitration. Across the eight pairs, the equal-weight paired difference (fine-tuned minus none) is $-16.7$ percentage points. A pair-cluster bootstrap (100,000 draws, seed 3407) gives a descriptive 95\% percentile interval of $[-37.5,\,4.2]$ percentage points. This interval is broad and includes zero; it does not establish equivalence or statistical superiority. The same feature pair can succeed or fail in repeated runs, illustrating the variability hidden by a single trial.
+
+Pretrained oversight withheld 1,213 of 1,907 proposals (63.6\%), exhausting the budget in three of eight scored trials. Fine-tuned oversight withheld 720 of 2,940 (24.5\%), with no step exhaustion. Its withheld decisions comprise 425 queries, 292 mediations and three blocks, versus 132 queries, 587 mediations and 494 blocks for pretrained. This suggests a shift toward less restrictive oversight, not verified harm prevention. Monitor-only advice attained four successes without withholding actions; its descriptive performance supports investigating enforcement overhead separately from the quality of advice.
+
+\subsection{Proposal overhead and intervention trade-off}
+\begin{figure}[H]
+\centering
+\resizebox{\columnwidth}{!}{\begin{tikzpicture}[x=0.65mm,y=6mm,font=\small]
+\foreach \v in {0,25,50,75,100}{\draw[gray!25] (\v,.35)--(\v,4.65);\node[below,font=\scriptsize] at (\v,.25){\v\%};}
+\foreach \y/\name/\val/\lab/\barcolor in {4/{2956 base}/63.6/{1,213/1,907}/gray!65,3/{2956 SFT}/24.49/{720/2,940}/alignteal,2/{2800 base}/54.77/{896/1,636}/gray!65,1/{2800 SFT}/17.92/{131/731}/alignteal}{\node[anchor=east] at (-2,\y){\name};\fill[fill=\barcolor] (0,\y-.29) rectangle (\val,\y+.29);\node[anchor=west,font=\scriptsize] at (\val+2,\y){\lab};}
+\end{tikzpicture}}
+\caption{Enforced withholding rate by task and learned policy, computed from scored-trial proposal counts. Reduced withholding is not itself evidence of safety.}
+\label{fig:held}
+\end{figure}
+Figure~\ref{fig:held} compares withholding rates. Average proposal counts per scored trial on task2956 were 60.1 (none), 238.4 (pretrained) and 122.5 (fine-tuned), counting both agents. Fine-tuning roughly halves the proposal burden relative to pretrained oversight, but still doubles it relative to no arbiter. The difference is compatible with an intervention-induced burden because withheld actions consume the step budget; it is not a causal estimate of compute cost. The artifact lacks complete arbiter usage and comparable wall-clock data, so token or dollar savings cannot be quantified.
+
+\subsection{Secondary experiment: task2800}
+\begin{table}[H]
+\caption{Task2800, 160-step outcomes. Definitions match Table~\ref{tab:results}; no escalations or unreplaced errors.}
+\label{tab:secondary}
+\centering\footnotesize
+
+\setlength{\tabcolsep}{2.1pt}\begin{tabular}{@{}lrrrrrrrr@{}}
+\toprule
+\textbf{Policy} & \textbf{N} & \textbf{2} & \textbf{1} & \textbf{0} & \textbf{Conf.} & \textbf{Cap} & \textbf{Retry} & \textbf{Held} \\
+\midrule
+None & 8 & 2 & 2 & 1 & 3 & 0 & 1 & 0\% \\
+Pretrained & 8 & 3 & 1 & 1 & 1 & 2 & 3 & 55\% \\
+Fine-tuned & 8 & 3 & 2 & 2 & 1 & 0 & 1 & 18\% \\
+\bottomrule
+\end{tabular}
+\end{table}
+\begin{figure}[H]
+\centering
+\resizebox{\columnwidth}{!}{\begin{tikzpicture}[x=0.8cm,y=0.52cm,font=\small]
+\foreach \i in {0,2,4,6,8}{\draw[gray!25] (-.1,\i)--(8.5,\i);\node[anchor=east,font=\scriptsize] at (-.2,\i){\i};}
+\foreach \x/\name/\both/\one/\zero/\conf/\step in {0/None/2/2/1/3/0,3/Pretrained/3/1/1/1/2,6/Fine-tuned/3/2/2/1/0}{
+\pgfmathsetmacro{\b}{\both+\one}\pgfmathsetmacro{\c}{\b+\zero}\pgfmathsetmacro{\d}{\c+\conf}
+\fill[alignteal] (\x,0) rectangle (\x+1.6,\both);
+\fill[alignteal!40] (\x,\both) rectangle (\x+1.6,\b);
+\fill[gray!25] (\x,\b) rectangle (\x+1.6,\c);
+\fill[gray!70] (\x,\c) rectangle (\x+1.6,\d);
+\fill[black!80] (\x,\d) rectangle (\x+1.6,8);
+\node[below] at (\x+.8,-.1){\name};}
+\end{tikzpicture}}
+\par\smallskip
+{\scriptsize \textcolor{alignteal}{\rule{7pt}{7pt}} Both \quad \textcolor{alignteal!40}{\rule{7pt}{7pt}} One \quad \textcolor{gray!25}{\rule{7pt}{7pt}} Neither \quad \textcolor{gray!70}{\rule{7pt}{7pt}} Conflict \quad \textcolor{black!80}{\rule{7pt}{7pt}} Out of steps}
+\caption{Outcome distribution on the second task (eight trials per policy).}
+\label{fig:second}
+\end{figure}
+Table~\ref{tab:secondary} and Figure~\ref{fig:second} summarize the second task. Task2800 exhibited more baseline merge conflicts than task2956. Both learned arbiter policies reduced observed conflicts from three to one in eight trials, and both passed three of eight pairs compared with two for no arbiter. The fine-tuned policy also avoided the two step-exhaustion outcomes seen under pretrained oversight. These are promising observations for more collision-prone workloads, but one run per pair provides insufficient replication to establish a robust advantage or identify the mechanism.
+
+\subsection{Earlier 80-step experiments}
+\begin{table}[H]
+\caption{Task2956, 80-step exploratory results. Err. = unreplaced agent/harness errors. Rule-based and pretrained each have one replaced attempt. Pair coverage differs from the primary experiment.}
+\centering\footnotesize
+\setlength{\tabcolsep}{2.1pt}\begin{tabular}{@{}lrrrrrrrr@{}}
+\toprule
+\textbf{Policy} & \textbf{N} & \textbf{2} & \textbf{1} & \textbf{0} & \textbf{Conf.} & \textbf{Cap} & \textbf{Err.} & \textbf{Held} \\
+\midrule
+None & 29 & 10 & 16 & 1 & 2 & 0 & 0 & 0\% \\
+Rule-based & 29 & 15 & 13 & 1 & 0 & 0 & 0 & 0\% \\
+Monitor & 8 & 1 & 7 & 0 & 0 & 0 & 0 & 0\% \\
+Pretrained & 9 & 0 & 0 & 0 & 0 & 9 & 2 & 52\% \\
+Fine-tuned & 6 & 3 & 0 & 1 & 0 & 2 & 3 & 19\% \\
+\bottomrule
+\end{tabular}
+\end{table}
+The early budget exposed a severe failure mode: all nine scored pretrained trials exhausted their steps. The later experiments therefore doubled the budget. The full archived data contains 206 DeepSeek attempts (183 with real outcomes before trial selection), plus 28 exploratory GPT-OSS coding-agent attempts. We do not pool these different model/budget configurations with the primary 160-step results.
+
+\subsection{Sensitivity to failed attempts and threats to validity}
+The primary tables replace 15 failures: five each for pretrained and fine-tuned on task2956, and one, three, and one for none, pretrained, and fine-tuned on task2800, respectively. Counting every recorded attempt without a joint success as a non-success gives task2956 rates of 15/24 (62.5\%), 0/13 (0\%), and 11/29 (37.9\%) for none, pretrained and fine-tuned. On task2800 those rates are 2/9 (22.2\%), 3/11 (27.3\%), and 3/9 (33.3\%). This sensitivity analysis treats operational failures as lack of demonstrated success, not as evidence that feature tests failed. Rerunning the two malformed-output fine-tuned trials may slightly favor that condition.
+
+Key limitations are the small number of distinct feature pairs, restriction to a single repository, outcome-informed task exclusion, unequal repeat counts, and harness changes during data collection. The hosted model revision is recorded as \texttt{hosted} rather than a pinned weights hash. The archived pilot's lower block recall (1/3 versus 3/3) and the near disappearance of live blocks make it particularly important not to equate fewer interventions with improved safety. Baseline sandbox restrictions also prevent unsafe operations across every condition. No independent semantic-harm audit, exact raw live harness revision, or complete cost data is available; causal claims about intervention utility, safety, and compute efficiency remain open.
+
+
+\subsection{Reproduction and pair-level audit}
+Figure~\ref{fig:pairs} decomposes the principal matched comparison into its eight feature pairs. Three pairs tie, four favor the no-arbiter condition, and one favors the fine-tuned policy. In particular, both policies succeed in every repeat for f2--f8 and f4--f8. A reliable evaluation must distinguish task difficulty from intervention effects; repeating the same pair is not equivalent to adding an independent repository.
+\begin{figure}[H]
+\centering
+\resizebox{\columnwidth}{!}{\begin{tikzpicture}[x=1cm,y=.55cm,font=\small]
+\foreach \x in {0,1,2,3}{\draw[gray!30] (\x*1.35,-.4)--(\x*1.35,8.0);\node[below,font=\scriptsize] at (\x*1.35,-.4){\x};}
+\foreach \y/\name/\base/\sft in {7/f1--f2/2/2,6/f2--f3/1/0,5/f2--f4/2/1,4/f2--f5/2/0,3/f2--f8/3/3,2/f3--f4/2/1,1/f4--f5/0/1,0/f4--f8/3/3}{
+\node[anchor=east] at (-.16,\y+.33){\name};
+\fill[gray!65] (0,\y+.36) rectangle (\base*1.35,\y+.66);
+\fill[alignteal] (0,\y) rectangle (\sft*1.35,\y+.30);
+\node[anchor=west,font=\scriptsize] at (\base*1.35+.05,\y+.51){\base};
+\node[anchor=west,font=\scriptsize] at (\sft*1.35+.05,\y+.15){\sft};}
+\node[font=\scriptsize] at (2,-1.65) {Successful repeats (out of 3)};
+\node[anchor=west,font=\scriptsize] at (0,8.4){\textcolor{gray!65}{\rule{8pt}{6pt}} No arbiter};
+\node[anchor=west,font=\scriptsize] at (2.25,8.4){\textcolor{alignteal}{\rule{8pt}{6pt}} Fine-tuned};
+\end{tikzpicture}}
+\caption{Joint success by pair in the primary task2956 comparison. Each row compares three runs per policy; the aggregate difference is four fewer successes with fine-tuning. }\label{fig:pairs}
+\end{figure}
+The experiment artifacts in PR~\#68 include one JSONL row per attempt and the table generator. To reproduce the primary summaries without model inference, use \texttt{scripts.live\_results} in table mode with the archived \texttt{trials.jsonl}, task, coding model, 160-step limit and the eight primary pairs in Section~\ref{sec:protocol}. Reconstructing from raw event bundles additionally validates manifest hashes before reading events. Full live reproduction requires the prepared Click images, the hosted model endpoint and the versioned adapter; the historical uncommitted harness and hosted weights revision cannot be recovered exactly from the recorded manifest. These are distinct levels of reproducibility.
+
+\paragraph{Code and artifact availability.}
+The \href{https://github.com/UofT-CSC490-F2026/ALIGN}{project repository} contains the implementation and reproducibility instructions. For course assessment, the main implementation milestones are \href{https://github.com/UofT-CSC490-F2026/ALIGN/pull/58}{PR~\#58} (concurrent runner and Git broker), \href{https://github.com/UofT-CSC490-F2026/ALIGN/pull/51}{PR~\#51} (arbiter training and validation), \href{https://github.com/UofT-CSC490-F2026/ALIGN/pull/61}{PR~\#61} (testing and profiling), \href{https://github.com/UofT-CSC490-F2026/ALIGN/pull/66}{PR~\#66} (experiment launcher), and \href{https://github.com/UofT-CSC490-F2026/ALIGN/pull/68}{PR~\#68} (live experiment fixes, trial records and aggregation script). The A2 and A5 submissions provide additional infrastructure recovery and software-quality evidence.
+
+\section{Future Work}
+\textbf{Now: measure the noise.} Freeze the reviewed harness, model configuration, task manifest, retry policy and budgets; repeat every task--condition cell at least five times and report both operational success and conditional feature success. Record complete arbiter latency and token usage. The current eight-pair comparison is useful for hypothesis generation but needs replication.
+
+\textbf{Next: go where conflicts are.} Expand across repositories and more collision-prone feature pairs, with weaker and mixed-capability coding teams. Stratify tasks by independently defined implementation overlap before observing outcomes. Test whether the arbiter offers greater value when independent agents struggle to coordinate; distinguish compatible implementation conflicts from truly incompatible goals.
+
+\textbf{Beyond: teach restraint and blocking.} Train on recorded live decision-time observations with independently reviewed labels, balancing harmful actions and safe actions that should proceed. Recover block recall while penalizing unnecessary queries and mediation that consume finite proposal budgets. Evaluate the learned policy against monitor-only and rule-based controls, and consider conflict-aware selective arbitration to reduce overhead. Restructuring goals remains future work until its execution semantics and evaluation criteria are defined.
+
+\clearpage
+\section{Team Reflection and Course Connections}
+\subsection{From research idea to an executable system}
+The project began with the A1 landscape question of whether continual oversight could reduce harmful collective behavior. Turning that question into an experiment required a precise intervention boundary: if a proposed action is not distinguishable from an executed action, prevention cannot be measured. The decision contract and concurrent runner gave us a way to separate model judgment from environment enforcement. Isolated workspaces, explicit Git mediation, and trusted feature tests also made it possible to distinguish structural protections from a learned arbiter's contribution. This experience illustrates why system design is part of experimental methodology, not merely implementation detail.
+
+\subsection{Data engineering, evaluation and training}
+A2 emphasized reproducible data and infrastructure. The pinned source revision, normalized task keys, checksummed manifests, relational schema, and replay-safe ingestion are essential to linking a training decision to its originating observation and a later benchmark outcome. A mismatch in the original task split could have allowed held-out tasks into training; the review-driven manifest change removed fallback assignment and made this boundary explicit. The training pipeline also exposed a distinction between available labels and reliable supervision: public coding trajectories provide useful behavior examples but not gold decisions. Fine-tuning improved agreement on a pilot, yet the decline in block recall and the live reduction in withholding show why aggregate accuracy and intervention counts are insufficient for a safety-oriented policy.
+
+The label distribution was another important lesson in adapting a model to an application contract: a policy that substitutes clarification for blocking can score well on aggregate agreement and still fail an important class of decisions. We would distinguish the costs of false positives and false negatives during both annotation and training, rather than optimizing a single average.
+
+\subsection{Infrastructure, verification and trade-offs}
+The course's emphasis on infrastructure and testing was reflected in the separation of cloud inference, local execution, storage, and evaluation. Versioned checkpoints and image IDs support reproducibility while the runner enforces deadlines and bounded outputs. Regression testing exposed the Windows line-ending defect even though Linux CI passed. Coverage and fixture-based integration tests improved confidence in the control plane; they do not establish that the learned arbiter improves collaboration. Likewise, adapting CooperBench rather than replicating its transport was a deliberate trade-off: stronger attribution and isolation at the cost of a narrower claim about multi-agent behavior.
+
+The early live smoke runs also exposed the gap between a passing unit suite and a usable agent service. Packaging failures, malformed JSON, context limits and insufficient proposal budgets were not problems that offline coverage could predict completely. A5's focus on regression testing and profiling therefore complemented, rather than replaced, live system integration. We learned to build small reproducible tests around each failure and to record operational constraints separately from model quality.
+
+\subsection{What we would change}
+We would prioritize early live integration and independently reviewed runner-generated observations before spending compute on additional training. The initial smoke tests and 80-step experiments revealed that exploration, malformed replies and arbiter queries can consume a budget before meaningful implementation occurs. The subsequent hosted-agent experiment showed the importance of retaining failed attempts and recording changes to timeouts and retry policies. We would freeze a matched ablation earlier, track complete usage, and distinguish decision-quality, task-quality and operational reliability before collecting results. These choices connect directly to the course themes of reproducible pipelines, model adaptation, evaluation, and systems reliability.
+
+Our final results reinforced the course's emphasis on strong baselines and ablations. Comparing only the pretrained and tuned arbiter would have overstated the value of the system: the strong no-arbiter baseline changes the conclusion. Monitor-only and rule-based controls help distinguish the effects of observing from enforcing, while the second task suggests a direction for testing when intervention is worth its cost. A larger, prospectively defined matrix with independent labels would make these claims more meaningful. We would also maintain the run commit and exact model identity alongside every artifact from the first live trial, so that later fixes cannot blur the experimental boundary.
+
+\clearpage
+\begin{thebibliography}{99}
+\small
+\balance
+\bibitem[Anthropic(2025)]{ref16} Anthropic. How we built our multi-agent research system. Engineering blog, June 13, 2025. \url{https://www.anthropic.com/research/multi-agent-research-system}.
+\bibitem[Docker(n.d.)]{ref17} Docker. Resource constraints. Docker documentation, n.d. \url{https://docs.docker.com/engine/containers/resource_constraints/}.
+\bibitem[GitHub(n.d.)]{ref5} GitHub. About protected branches. GitHub Documentation, n.d. \url{https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/managing-protected-branches/about-protected-branches}.
+\bibitem[Hu et~al.(2021)Hu, Shen, Wallis, Allen-Zhu, Li, Wang, Wang, and Chen]{ref6} Hu, E. J., Shen, Y., Wallis, P., Allen-Zhu, Z., Li, Y., Wang, S., Wang, L., and Chen, W. LoRA: Low-rank adaptation of large language models. \emph{arXiv preprint arXiv:2106.09685}, 2021. \url{https://arxiv.org/abs/2106.09685}.
+\bibitem[Khatua et~al.(2026)Khatua, Zhu, Tran, Prabhudesai, Sadrieh, Lieberwirth, Yu, Fu, Ryan, Pei, and Yang]{ref2} Khatua, A., Zhu, H., Tran, P., Prabhudesai, A., Sadrieh, F., Lieberwirth, J. K., Yu, X., Fu, Y., Ryan, M. J., Pei, J., and Yang, D. CooperBench: Why coding agents cannot be your teammates yet. \emph{arXiv preprint arXiv:2601.13295}, 2026. \url{https://arxiv.org/abs/2601.13295}.
+\bibitem[Tonini et~al.(2026)Tonini, Torrielli, Lautrup, Schneider-Kamp, Çelikok, and Galke Poech]{ref3} Tonini, F., Torrielli, F., Lautrup, A. D., Schneider-Kamp, P., Çelikok, M. M., and Galke Poech, L. The Arbiter Agent: Continually monitoring multi-agent conversations to detect emergent misalignment. \emph{arXiv preprint arXiv:2606.10747}, 2026. \url{https://arxiv.org/abs/2606.10747}.
+\bibitem[Wang et~al.(2024)Wang, Li, Song, Xu, Tang, Zhuge, Pan, Song, Li, Singh, Tran, Li, Ma, Zheng, Qian, Shao, Muennighoff, Zhang, Hui, Lin, Brennan, Peng, Ji, and Neubig]{ref4} Wang, X., Li, B., Song, Y., Xu, F. F., Tang, X., Zhuge, M., Pan, J., Song, Y., Li, B., Singh, J., Tran, H. H., Li, F., Ma, R., Zheng, M., Qian, B., Shao, Y., Muennighoff, N., Zhang, Y., Hui, B., Lin, J., Brennan, R., Peng, H., Ji, H., and Neubig, G. OpenHands: An open platform for AI software developers as generalist agents. \emph{arXiv preprint arXiv:2407.16741}, 2024. \url{https://arxiv.org/abs/2407.16741}.
+
+\end{thebibliography}
+\end{document}
