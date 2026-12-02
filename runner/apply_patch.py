@@ -49,27 +49,32 @@ def update(path, body):
     groups = hunks(body)
     position = 0
     for number, hunk in enumerate(groups, 1):
-        old, new = [], []
+        steps = []
         for line in hunk:
             if line == "":
                 # A bare empty line inside a hunk is an empty context line.
-                old.append("")
-                new.append("")
-            elif line[0] == " ":
-                old.append(line[1:])
-                new.append(line[1:])
-            elif line[0] == "-":
-                old.append(line[1:])
-            elif line[0] == "+":
-                new.append(line[1:])
+                steps.append((" ", ""))
+            elif line[0] in " -+":
+                steps.append((line[0], line[1:]))
             else:
                 raise PatchError(f"{path}: hunk {number}: every line must start with ' ', '-' or '+': {line[:60]!r}")
-        while old and new and old[-1] == "" and new[-1] == "":
-            old.pop()
-            new.pop()
+        while steps and steps[-1] == (" ", ""):
+            steps.pop()
+        old = [text for kind, text in steps if kind != "+"]
         at = find(lines, old, position)
         if at < 0:
             raise PatchError(f"{path}: hunk {number}: could not find these lines in the file:\n" + "\n".join(old[:8]))
+        # Context lines keep the file's own text, so a context line typed with the wrong
+        # indentation (matched by the whitespace fallback) cannot re-indent the file.
+        new, cursor = [], at
+        for kind, text in steps:
+            if kind == " ":
+                new.append(lines[cursor])
+                cursor += 1
+            elif kind == "-":
+                cursor += 1
+            else:
+                new.append(text)
         lines[at:at + len(old)] = new
         position = at + len(new)
     with open(path, "w", encoding="utf-8") as stream:

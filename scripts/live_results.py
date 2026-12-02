@@ -48,6 +48,8 @@ def outcome(row):
     if row["status"] == "completed":
         if row["merge_status"] == "conflicts":
             return "conflict"
+        if len(row["tests"]) != 2:
+            return "harness_error"
         return OUTCOMES[2 - sum(result == "passed" for result in row["tests"].values())]
     if (row["failure_reason"] == "TimeoutError" and row["most_agent_steps"] >= row["max_steps"]
             and not row["last_tool_timed_out"]):

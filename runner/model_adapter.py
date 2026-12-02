@@ -89,6 +89,9 @@ class ChatClient:
             raise ValueError("Expected JSON object")
         return result
 
+class ModelUnavailable(RuntimeError):
+    """The model gave no reply at all (request failed, context full); asking it to rewrite the reply cannot help."""
+
 def reply_to_proposal(reply):
     """Turn a model reply into a runner proposal: drop the thought and join a line list into one command.
 
@@ -168,9 +171,10 @@ class ChatAgent:
                     raise
                 if result is not None:
                     messages.append({"role":"assistant","content":json.dumps(result,ensure_ascii=False)})
-                messages.append({"role":"user","content":f"Invalid proposal ({error}). Reply with exactly one valid JSON object whose only "
-                                 "top-level keys are action and files_touched. files_touched goes beside action, not inside it: "
-                                 "{\"action\":{\"tool\":\"bash\",\"lines\":[\"...\"]},\"files_touched\":[]}"})
+                messages.append({"role":"user","content":f"Invalid proposal ({error}). Reply with exactly one valid JSON object: "
+                                 "{\"done\":true} if your goal is implemented, otherwise "
+                                 "{\"thought\":\"...\",\"action\":{\"tool\":\"bash\",\"lines\":[\"...\"]},\"files_touched\":[]}. "
+                                 "files_touched goes beside action, not inside it."})
         # History keeps the reply as the model wrote it, so later turns show it its own format.
         self.history.append({"proposal":result})
         return proposal

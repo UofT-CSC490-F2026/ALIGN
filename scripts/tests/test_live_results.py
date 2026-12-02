@@ -50,6 +50,7 @@ class OutcomeTests(unittest.TestCase):
                 self.assertEqual(outcome(trial_row(trial(tests=tests), "x")), expected)
         conflict = trial(tests=(), end={"status": "completed", "merge_status": "conflicts"})
         self.assertEqual(outcome(trial_row(conflict, "x")), "conflict")
+        self.assertEqual(outcome(trial_row(trial(tests=()), "x")), "harness_error")
 
     def test_failures(self):
         timeout = {"status": "failed", "failure_reason": "TimeoutError"}

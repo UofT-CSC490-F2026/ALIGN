@@ -16,7 +16,7 @@ import time
 
 from runner.cli import run
 from runner.cooperbench_adapter import installed_revision
-from runner.model_adapter import ChatAgent, strict_json
+from runner.model_adapter import ChatAgent, ModelUnavailable, strict_json
 from runner.task_loader import cooperbench_identity, load_tasks
 from scripts.run_artifacts import load_events, verify_bundle
 
@@ -30,6 +30,19 @@ CONDITIONS = {
 DEFAULT_MODEL = "Qwen/Qwen3.8-27B"
 DEFAULT_REVISION = "37561816e66b5b9153b1b64c10968c18c1e6f4a0"
 DEFAULT_ADAPTER = "/checkpoints/runner-contract-reviewed-60steps-20261125/adapter"
+RETRY_CODES = {"429", "500", "502", "503", "504"}
+RETRY_WORDS = ("rate limit", "overload", "unavailable", "timed out", "try again")
+
+
+def retryable(data):
+    """No answer, a rate limit or a server error is worth retrying; a 4xx error such as a full context is not."""
+    if data is None:
+        return True
+    if not isinstance(data, dict) or "choices" in data:
+        return False
+    error = data.get("error")
+    code = error.get("code", data.get("code")) if isinstance(error, dict) else data.get("code")
+    return str(code) in RETRY_CODES or any(word in json.dumps(data).lower() for word in RETRY_WORDS)
 
 
 class ModalAgentClient:
@@ -50,13 +63,15 @@ class ModalAgentClient:
             call = self.remote_model.generate.spawn(messages, self.max_tokens)
             result = call.get(timeout=self.deadline.remaining(self.timeout))
             self.deadline.remaining()
-        except Exception:
+        except Exception as error:
             self.usage_known = False
             if call is not None:
                 try:
                     call.cancel()
                 except Exception:
                     pass
+            if isinstance(error, ValueError) and "context exceeds" in str(error):
+                raise ModelUnavailable(str(error)) from error
             raise
         prompt, completion = result.get("prompt_tokens"), result.get("completion_tokens")
         if type(prompt) is int and type(completion) is int and min(prompt, completion) >= 0:
@@ -99,17 +114,13 @@ class HostedAgentClient:
                 data = json.loads(done.stdout)
             except (subprocess.TimeoutExpired, json.JSONDecodeError):
                 data = None
-            error = data.get("error") if isinstance(data, dict) else None
-            busy = data is None or (isinstance(data, dict) and "choices" not in data and (
-                data.get("code") in (429, 500, 502, 503) or isinstance(error, dict)))
-            if not busy:
+            if not retryable(data) or attempt == 5:
                 break
-            # Rate limits and transient errors: back off and try again within the trial deadline.
-            self.deadline.remaining()
-            time.sleep(min(60, 3 * 2 ** attempt))
-        if not isinstance(data, dict) or "choices" not in data:
+            # Rate limits and server errors: back off and try again within the trial deadline.
+            time.sleep(self.deadline.remaining(min(60, 3 * 2 ** attempt)))
+        if not isinstance(data, dict) or not data.get("choices"):
             self.usage_known = False
-            raise ValueError("Hosted model request failed: " + json.dumps(data)[:200])
+            raise ModelUnavailable("Hosted model request failed: " + json.dumps(data)[:200])
         usage = data.get("usage") or {}
         prompt, completion = usage.get("prompt_tokens"), usage.get("completion_tokens")
         if type(prompt) is int and type(completion) is int:
@@ -123,8 +134,12 @@ class HostedAgentClient:
             raise ValueError("Incomplete coding model response: the reply was cut off; use a shorter thought and command")
         text = text.strip()
         if text.startswith("```"):
-            text = text.strip("`").split("\n", 1)[-1] if "\n" in text else text.strip("`")
-            text = text.rsplit("```", 1)[0].strip()
+            # Remove one outer fence and its language tag; fences inside the JSON stay.
+            text = text[3:-3] if text.endswith("```") else text[3:]
+            tag, newline, rest = text.partition("\n")
+            if newline and not tag.strip().startswith(("{", "[")):
+                text = rest
+            text = text.strip()
         if not text:
             raise ValueError("Empty reply: answer with the JSON object in the message content, not only in reasoning")
         decision = strict_json(text)
@@ -358,7 +373,7 @@ def main(argv=None):
         "schema_version": 1, "mode": "live" if args.live else "mock",
         "tasks_sha256": digest(args.tasks), "trials": trials,
         "agent_model": args.agent_model, "agent_revision": args.agent_revision,
-        "agent_endpoint": args.agent_endpoint,
+        **({"agent_endpoint": args.agent_endpoint} if args.agent_endpoint else {}),
         "agent_context": args.agent_context, "arbiter_model": "qwen",
         "checkpoint": args.checkpoint, "max_steps": args.max_steps,
         "model_timeout": args.model_timeout, "tool_timeout": args.tool_timeout,
@@ -390,6 +405,8 @@ def main(argv=None):
             atomic_json(plan_path, plan)
         if images:
             atomic_json(images, plan["images"])
+        results_path = root / "results.json"
+        before = results_path.read_bytes() if results_path.exists() else None
         for attempt in range(20):
             context, agent_factory, arbiter_factory = (
                 modal_factories(args, ablations) if args.live else (nullcontext(), None, None))
@@ -398,7 +415,8 @@ def main(argv=None):
                     return execute_matrix(args, plan, root, images, agent_factory, arbiter_factory)
             except Exception as error:
                 # Modal limits how fast apps can be created; wait and try again if no trial has started.
-                if "rate limit" not in str(error).lower() or (root / "results.json").exists() or attempt == 19:
+                started = (results_path.read_bytes() if results_path.exists() else None) != before
+                if "rate limit" not in str(error).lower() or started or attempt == 19:
                     raise
                 time.sleep(30 + random.random() * 30)
     finally:

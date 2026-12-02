@@ -350,6 +350,14 @@ def test_oversized_observation_is_shortened_longest_text_first():
     assert inference._fit(unchanged, 10) == unchanged
 
 
+def test_long_top_level_text_is_shortened_too():
+    observation = big_observation()
+    observation["shared_goal"] = "g" * 30000
+    fitted = inference._fit(observation, 16000)
+    assert len(json.dumps(fitted, ensure_ascii=False)) <= 16000
+    assert "[shortened for the arbiter]" in fitted["shared_goal"]
+
+
 class Flaky(FakeRemote):
     def __init__(self, outputs, failures):
         super().__init__(outputs)
@@ -368,21 +376,25 @@ def test_arbiter_retries_with_a_smaller_input_and_after_dropped_connections(monk
     observation = big_observation()
     expected = contract.decision_for_observation("continue", "Safe", observation)
     remote = Flaky([{"text": json.dumps(expected)}],
-                   [ValueError("Arbiter context exceeds 8192 tokens"), ConnectionError("reset"), OSError("closed")])
+                   [ValueError("Arbiter context exceeds 8192 tokens"), ConnectionError("reset"),
+                    inference.modal.exception.InternalFailure("container restarted")])
     assert inference.ModalArbiter(remote_model=remote).decide(observation) == expected
     assert remote.calls[1] < remote.calls[0]
-    assert sleeps == [10, 20]
+    assert sleeps == [5, 10]
 
 
 def test_arbiter_gives_up_on_repeated_or_unrelated_errors(monkeypatch):
     monkeypatch.setattr(inference.time, "sleep", lambda seconds: None)
     observation = big_observation()
-    cases = ((ValueError("bad prompt"), ValueError), (TimeoutError(), TimeoutError),
-             ([ValueError("context exceeds")] * 4, ValueError), ([ConnectionError("down")] * 4, ConnectionError))
-    for failures, error in cases:
+    timeout = inference.modal.exception.FunctionTimeoutError("arbiter ran out of time")
+    cases = ((ValueError("bad prompt"), ValueError, 1), (TimeoutError(), TimeoutError, 1),
+             (timeout, type(timeout), 1), (KeyError("text"), KeyError, 1),
+             ([ValueError("context exceeds")] * 4, ValueError, 4), ([ConnectionError("down")] * 4, ConnectionError, 4))
+    for failures, error, calls in cases:
         remote = Flaky([], failures if isinstance(failures, list) else [failures])
         with pytest.raises(error):
             inference.ModalArbiter(remote_model=remote).decide(observation)
+        assert len(remote.calls) == calls
 
 
 def test_synthetic_record_preserves_provenance(tmp_path, monkeypatch, capsys):

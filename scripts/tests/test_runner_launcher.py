@@ -15,7 +15,7 @@ from runner import launch_experiments as launcher
 from runner.deadline import TrialDeadline
 from runner.launch_experiments import (HostedAgentClient, ModalAgentClient, atomic_json, digest,
                                        inspect_attempt, main, modal_factories, pin_images, trial_matrix)
-from runner.model_adapter import ChatAgent
+from runner.model_adapter import ChatAgent, ModelUnavailable
 from scripts.normalize_tasks import normalized_custom, write_output
 
 
@@ -97,6 +97,9 @@ class LauncherTests(unittest.TestCase):
             client.generate([])
         call.cancel.assert_called_once()
         self.assertFalse(client.usage_known)
+        call.get.side_effect = ValueError("Coding model context exceeds configured limit")
+        with self.assertRaisesRegex(ModelUnavailable, "context exceeds"):
+            client.generate([])
 
     def test_modal_client_keeps_the_original_error_when_cancel_fails(self):
         call = Mock()
@@ -138,26 +141,43 @@ class HostedAgentClientTests(unittest.TestCase):
         self.assertEqual((body["model"], body["temperature"], body["max_tokens"]), ("deepseek", 0, 4000))
 
     def test_code_fences_are_removed(self):
-        for text in ('```json\n{"done": true}\n```', '```{"done": true}```'):
+        for text in ('```json\n{"done": true}\n```', '```{"done": true}```', '```\n{"done": true}'):
             with self.subTest(text=text):
                 self.assertEqual(self.run_with(reply(text))[1], {"done": True})
 
-    def test_rate_limits_and_bad_output_are_retried_with_backoff(self):
-        busy = subprocess.CompletedProcess([], 0, stdout=json.dumps({"code": 429, "message": "slow down"}), stderr="")
-        errored = subprocess.CompletedProcess([], 0, stdout=json.dumps({"error": {"message": "overloaded"}}), stderr="")
-        client, result, run, sleep = self.run_with(
-            raw("not json"), subprocess.TimeoutExpired("modal", 1), busy, errored, reply('{"done": true}'))
-        self.assertEqual(result, {"done": True})
-        self.assertEqual(run.call_count, 5)
-        self.assertEqual([call.args[0] for call in sleep.call_args_list], [3, 6, 12, 24])
+    def test_fences_inside_the_reply_are_kept(self):
+        lines = ["cat > README.md <<'EOF'", "```python", "x = 1", "```", "EOF"]
+        inner = json.dumps({"thought": "docs", "action": {"tool": "bash", "lines": lines}, "files_touched": []})
+        self.assertEqual(self.run_with(reply("```json\n" + inner + "\n```"))[1]["action"]["lines"], lines)
 
-    def test_persistent_failure_raises(self):
+    def test_rate_limits_and_bad_output_are_retried_with_backoff(self):
+        busy = raw(json.dumps({"code": 429, "message": "slow down"}))
+        errored = raw(json.dumps({"error": {"message": "Model is overloaded"}}))
+        server = raw(json.dumps({"error": {"code": "503", "message": "x"}}))
+        client, result, run, sleep = self.run_with(
+            raw("not json"), subprocess.TimeoutExpired("modal", 1), busy, errored, server, reply('{"done": true}'))
+        self.assertEqual(result, {"done": True})
+        self.assertEqual(run.call_count, 6)
+        self.assertEqual([call.args[0] for call in sleep.call_args_list], [3, 6, 12, 24, 48])
+
+    def test_persistent_failure_raises_without_a_last_sleep(self):
         client = self.client()
-        with patch.object(launcher.subprocess, "run", return_value=raw("not json")), \
-             patch.object(launcher.time, "sleep"):
-            with self.assertRaisesRegex(ValueError, "Hosted model request failed"):
+        with patch.object(launcher.subprocess, "run", return_value=raw("not json")) as run, \
+             patch.object(launcher.time, "sleep") as sleep:
+            with self.assertRaisesRegex(ModelUnavailable, "Hosted model request failed"):
                 client.generate([])
+        self.assertEqual((run.call_count, sleep.call_count), (6, 5))
         self.assertFalse(client.usage_known)
+
+    def test_permanent_errors_fail_at_once(self):
+        for data in ({"error": {"message": "maximum context length is 131072 tokens", "code": 400}},
+                     {"choices": []}, [1, 2]):
+            with self.subTest(data=data):
+                with patch.object(launcher.subprocess, "run", return_value=raw(json.dumps(data))) as run, \
+                     patch.object(launcher.time, "sleep") as sleep:
+                    with self.assertRaises(ModelUnavailable):
+                        self.client().generate([])
+                self.assertEqual((run.call_count, sleep.call_count), (1, 0))
 
     def test_cut_off_empty_and_non_object_replies_are_rejected(self):
         cases = ((reply('{"do', finish="length"), "cut off"), (reply(""), "Empty reply"),
@@ -355,6 +375,10 @@ class MainTests(unittest.TestCase):
         self.assertEqual(code, 0)
         plan = recorded["plan"]
         self.assertEqual((plan["agent_endpoint"], plan["agent_revision"]), ("https://example.modal.direct", "hosted"))
+        printed = io.StringIO()
+        with redirect_stdout(printed):
+            main(self.base())
+        self.assertNotIn("agent_endpoint", json.loads(printed.getvalue()))
         self.assertEqual(plan["cooperbench_revision"], "c" * 40)
         self.assertEqual(json.loads(recorded["images"].read_text()), {"repo:task1": "sha256:" + "b" * 64})
         sleep.assert_not_called()
@@ -367,9 +391,26 @@ class MainTests(unittest.TestCase):
             def __exit__(self, *exc):
                 return False
 
+        (self.root / "runs").mkdir()
+        (self.root / "runs" / "results.json").write_text("[]", encoding="utf-8")
         code, _, sleep = self.live_run([Limited(), nullcontext()])
         self.assertEqual(code, 0)
         sleep.assert_called_once()
+
+    def test_rate_limit_after_a_trial_started_is_not_retried(self):
+        def execute(args, plan, root, images, agent_factory, arbiter_factory):
+            (root / "results.json").write_text("[{}]", encoding="utf-8")
+            raise RuntimeError("App creation rate limit exceeded")
+
+        with patch.object(launcher, "installed_revision", return_value="c" * 40), \
+             patch.object(launcher, "pin_images", return_value={}), \
+             patch.object(launcher, "modal_factories", return_value=(nullcontext(), None, None)), \
+             patch.object(launcher, "execute_matrix", side_effect=execute), \
+             patch.object(launcher.time, "sleep") as sleep:
+            with self.assertRaisesRegex(RuntimeError, "rate limit"):
+                main(self.live("--agent-endpoint", "https://example.modal.direct", "--ablations", "none",
+                               "--max-trials", "1"))
+        sleep.assert_not_called()
 
     def test_other_errors_are_not_retried(self):
         class Broken:

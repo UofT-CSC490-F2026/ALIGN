@@ -14,7 +14,7 @@ from runner.arbiter_prompt import prompt_hash
 from runner.arbitration import ConstantArbiter
 from runner.cli import main, run
 from runner.environment import MockEnvironment
-from runner.model_adapter import ChatClient, ChatAgent, ChatArbiter, strict_json
+from runner.model_adapter import ChatClient, ChatAgent, ChatArbiter, ModelUnavailable, strict_json
 from scripts.run_artifacts import load_events
 from test_runner_orchestration import task
 
@@ -291,6 +291,19 @@ class AgentRetryTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError,'Invalid proposal'):
             ChatAgent(client).propose({'goal':'edit'})
         self.assertEqual(len(client.seen),6)
+
+    def test_a_model_that_cannot_answer_is_not_asked_again(self):
+        client=self.Replies(ModelUnavailable('Hosted model request failed'),self.GOOD)
+        with self.assertRaises(ModelUnavailable):
+            ChatAgent(client).propose({'goal':'edit'})
+        self.assertEqual(len(client.seen),1)
+
+    def test_retry_feedback_allows_a_thought_and_done(self):
+        client=self.Replies(self.NESTED,self.GOOD)
+        ChatAgent(client).propose({'goal':'edit'})
+        feedback=client.seen[1][-1]['content']
+        self.assertIn('"thought"',feedback)
+        self.assertIn('{"done":true}',feedback)
 
     def test_lines_become_one_command_and_the_thought_stays_in_history(self):
         reply={'thought':'Patch next','action':{'tool':'bash','lines':['cat <<EOF','  indented','EOF']},'files_touched':[]}

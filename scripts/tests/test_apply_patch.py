@@ -50,6 +50,13 @@ class ApplyPatchTests(unittest.TestCase):
         apply(patch_text("*** Update File: core.py", "@@", " def g():   ", "-  return 2", "+    return 3"))
         self.assertIn("    return 3", Path("core.py").read_text())
 
+    def test_context_typed_with_the_wrong_indentation_keeps_the_file_indentation(self):
+        apply(patch_text("*** Update File: core.py", "@@", " def f():", " return 1", "+    # one"))
+        self.assertTrue(Path("core.py").read_text().startswith("def f():\n    return 1\n    # one\n"))
+        Path("nested.py").write_text("def f(x):\n    if x:\n        return 1\n", encoding="utf-8")
+        apply(patch_text("*** Update File: nested.py", "@@", " if x:", "-        return 1", "+        return 2"))
+        self.assertEqual(Path("nested.py").read_text(), "def f(x):\n    if x:\n        return 2\n")
+
     def test_add_and_delete_files(self):
         self.assertEqual(apply(patch_text("*** Add File: pkg/new.py", "+x = 1", "+")), ["added pkg/new.py"])
         self.assertEqual(Path("pkg/new.py").read_text(), "x = 1\n")
